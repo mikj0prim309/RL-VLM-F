@@ -150,7 +150,9 @@ class RewardModelScore:
             self.buffer_seg1 = np.empty((self.capacity, size_segment, self.ds+self.da), dtype=np.float32)
             self.buffer_seg2 = np.empty((self.capacity, size_segment, self.ds+self.da), dtype=np.float32)
         else:
-            assert self.size_segment == 1
+            if self.size_segment != 1:
+                print(f"Warning: image_reward=True but size_segment={self.size_segment}; overriding to 1")
+                self.size_segment = 1
             self.buffer_seg1 = np.empty((self.capacity, 1, image_height, image_width, 3), dtype=np.uint8)
             self.buffer_seg2 = np.empty((self.capacity, 1, image_height, image_width, 3), dtype=np.uint8)
             self.image_height = image_height
@@ -202,11 +204,20 @@ class RewardModelScore:
         self.flip_vlm_label = flip_vlm_label
         self.train_times = 0
         self.save_query_interval = save_query_interval
-        self.cached_label_path = cached_label_path
+        # normalize cached label path and verify existence
+        if cached_label_path is None:
+            self.cached_label_path = None
+        else:
+            self.cached_label_path = os.path.abspath(cached_label_path)
+            if not os.path.exists(self.cached_label_path):
+                print(f"Warning: cached_label_path '{self.cached_label_path}' does not exist. Disabling cached labels.")
+                self.cached_label_path = None
+
         if self.cached_label_path is not None:
             all_cached_labels = sorted(os.listdir(self.cached_label_path))
             self.all_cached_labels = [os.path.join(self.cached_label_path, x) for x in all_cached_labels]
             self.read_cache_idx = 0
+            print(f"Loaded {len(self.all_cached_labels)} cached label files from {self.cached_label_path}")
     
     def eval(self,):
         for i in range(self.de):
@@ -460,18 +471,23 @@ class RewardModelScore:
             img_t_1 = img_t_1.reshape(-1, img_t_1.shape[2], img_t_1.shape[3], img_t_1.shape[4])
             img_t_2 = img_t_2.reshape(-1, img_t_2.shape[2], img_t_2.shape[3], img_t_2.shape[4])
 
-        # Generate time index 
-        time_index = np.array([list(range(i*len_traj, i*len_traj+self.size_segment)) for i in range(mb_size)])
+        # Generate time index with safe handling when trajectory is shorter than size_segment
+        seg = self.size_segment
+        if len_traj <= seg:
+            print("Warning: trajectory length <= size_segment ({} <= {}), using full trajectory as segment.".format(len_traj, seg))
+            seg = len_traj
+        time_index = np.array([list(range(i*len_traj, i*len_traj+seg)) for i in range(mb_size)])
         if 'Cloth' not in self.env_name:
-            random_idx_2 = np.random.choice(len_traj-self.size_segment, size=mb_size, replace=True).reshape(-1,1)
+            max_start = max(1, len_traj - seg + 1)
+            random_idx_2 = np.random.choice(max_start, size=mb_size, replace=True).reshape(-1,1)
             time_index_2 = time_index + random_idx_2
-            random_idx_1 = np.random.choice(len_traj-self.size_segment, size=mb_size, replace=True).reshape(-1,1)
+            random_idx_1 = np.random.choice(max_start, size=mb_size, replace=True).reshape(-1,1)
             time_index_1 = time_index + random_idx_1
         else:
             time_index_2 = time_index
             time_index_1 = time_index
         if self.vlm_label:
-            image_time_index = np.array([[i*len_traj+self.size_segment - 1] for i in range(mb_size)])
+            image_time_index = np.array([[i*len_traj+seg - 1] for i in range(mb_size)])
             if 'Cloth' not in self.env_name:
                 image_time_index_2 = image_time_index + random_idx_2
                 image_time_index_1 = image_time_index + random_idx_1

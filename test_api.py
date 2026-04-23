@@ -1,0 +1,1 @@
+print("test_api.py disabled: API-key usage removed. Use cached labels or configure keys manually if needed.")

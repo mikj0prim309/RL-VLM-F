@@ -5,8 +5,8 @@ import gym
 import os
 import random
 import math
-import metaworld
-import metaworld.envs.mujoco.env_dict as _env_dict
+# import metaworld
+# import metaworld.envs.mujoco.env_dict as _env_dict
 from moviepy.editor import ImageSequenceClip
 from collections import deque
 from gym.wrappers.time_limit import TimeLimit
@@ -15,8 +15,8 @@ from collections import deque
 from skimage.util.shape import view_as_windows
 from torch import nn
 from torch import distributions as pyd
-from softgym.registered_env import env_arg_dict, SOFTGYM_ENVS
-from softgym.utils.normalized_env import normalize
+# from softgym.registered_env import env_arg_dict, SOFTGYM_ENVS
+# from softgym.utils.normalized_env import normalize
     
 def make_softgym_env(cfg):
     env_name = cfg.env.replace('softgym_','')

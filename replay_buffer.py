@@ -34,10 +34,30 @@ class ReplayBuffer(object):
         np.copyto(self.actions[self.idx], action)
         np.copyto(self.rewards[self.idx], reward)
         np.copyto(self.next_obses[self.idx], next_obs)
-        np.copyto(self.not_dones[self.idx], not done)
-        np.copyto(self.not_dones_no_max[self.idx], not done_no_max)
+        # store not_dones as float: 1.0 if not done else 0.0
+        try:
+            self.not_dones[self.idx] = 0.0 if bool(done) else 1.0
+        except Exception:
+            self.not_dones[self.idx] = 1.0
+        try:
+            self.not_dones_no_max[self.idx] = 0.0 if bool(done_no_max) else 1.0
+        except Exception:
+            self.not_dones_no_max[self.idx] = 1.0
         if image is not None and self.store_image:
-            np.copyto(self.images[self.idx], image)
+            # ensure image is uint8 and the expected shape
+            img = image
+            try:
+                img = img.astype(np.uint8)
+            except Exception:
+                img = (img * 255).astype(np.uint8)
+            # if size mismatch, try resizing centrally or cropping/pad; assume caller provided correct size
+            if img.shape != self.images[self.idx].shape:
+                try:
+                    import cv2
+                    img = cv2.resize(img, (self.images.shape[2], self.images.shape[1]))
+                except Exception:
+                    pass
+            np.copyto(self.images[self.idx], img)
 
         self.idx = (self.idx + 1) % self.capacity
         self.full = self.full or self.idx == 0
@@ -52,24 +72,24 @@ class ReplayBuffer(object):
             np.copyto(self.actions[self.idx:self.capacity], action[:maximum_index])
             np.copyto(self.rewards[self.idx:self.capacity], reward[:maximum_index])
             np.copyto(self.next_obses[self.idx:self.capacity], next_obs[:maximum_index])
-            np.copyto(self.not_dones[self.idx:self.capacity], done[:maximum_index] <= 0)
-            np.copyto(self.not_dones_no_max[self.idx:self.capacity], done_no_max[:maximum_index] <= 0)
+            np.copyto(self.not_dones[self.idx:self.capacity], (done[:maximum_index] <= 0).astype(np.float32))
+            np.copyto(self.not_dones_no_max[self.idx:self.capacity], (done_no_max[:maximum_index] <= 0).astype(np.float32))
             remain = self.window - (maximum_index)
             if remain > 0:
                 np.copyto(self.obses[0:remain], obs[maximum_index:])
                 np.copyto(self.actions[0:remain], action[maximum_index:])
                 np.copyto(self.rewards[0:remain], reward[maximum_index:])
                 np.copyto(self.next_obses[0:remain], next_obs[maximum_index:])
-                np.copyto(self.not_dones[0:remain], done[maximum_index:] <= 0)
-                np.copyto(self.not_dones_no_max[0:remain], done_no_max[maximum_index:] <= 0)
+                np.copyto(self.not_dones[0:remain], (done[maximum_index:] <= 0).astype(np.float32))
+                np.copyto(self.not_dones_no_max[0:remain], (done_no_max[maximum_index:] <= 0).astype(np.float32))
             self.idx = remain
         else:
             np.copyto(self.obses[self.idx:next_index], obs)
             np.copyto(self.actions[self.idx:next_index], action)
             np.copyto(self.rewards[self.idx:next_index], reward)
             np.copyto(self.next_obses[self.idx:next_index], next_obs)
-            np.copyto(self.not_dones[self.idx:next_index], done <= 0)
-            np.copyto(self.not_dones_no_max[self.idx:next_index], done_no_max <= 0)
+            np.copyto(self.not_dones[self.idx:next_index], (done <= 0).astype(np.float32))
+            np.copyto(self.not_dones_no_max[self.idx:next_index], (done_no_max <= 0).astype(np.float32))
             self.idx = next_index
         
     def relabel_with_predictor(self, predictor):

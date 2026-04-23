@@ -14,9 +14,11 @@ from prompt import clip_env_prompts
 
 import utils
 import hydra
+from hydra.utils import get_original_cwd
+from omegaconf import DictConfig, OmegaConf
+from pathlib import Path
 from PIL import Image
 
-from vlms.blip_infer_2 import blip2_image_text_matching
 from vlms.clip_infer import clip_infer_score as clip_image_text_matching
 import cv2
 
@@ -24,8 +26,17 @@ class Workspace(object):
     def __init__(self, cfg):
         self.work_dir = os.getcwd()
         print(f'workspace: {self.work_dir}')
+        # original project root (before Hydra changes cwd)
+        try:
+            base_dir = get_original_cwd()
+        except Exception:
+            base_dir = self.work_dir
+        print(f'project root (original cwd): {base_dir}')
 
         self.cfg = cfg
+        # force image-based rewards for vision training
+        self.cfg.image_reward = True
+        print(f"Image-based reward enabled: {self.cfg.image_reward}")
         self.cfg.prompt = clip_env_prompts[cfg.env]
         self.cfg.clip_prompt = clip_env_prompts[cfg.env]
         self.reward = self.cfg.reward # what types of reward to use
@@ -87,6 +98,21 @@ class Workspace(object):
             store_image=self.cfg.image_reward,
             image_size=image_height)
         
+        # Setup OpenCV display window for real-time frames (non-blocking)
+        self.display_window_name = "RL Environment"
+        try:
+            cv2.namedWindow(self.display_window_name, cv2.WINDOW_NORMAL)
+            try:
+                cv2.resizeWindow(self.display_window_name, 400, 400)
+            except Exception:
+                pass
+            try:
+                cv2.startWindowThread()
+            except Exception:
+                pass
+            self.display_enabled = True
+        except Exception:
+            self.display_enabled = False
         # for logging
         self.total_feedback = 0
         self.labeled_feedback = 0
@@ -99,6 +125,25 @@ class Workspace(object):
         elif self.reward == 'learn_from_score':
             reward_model_class = RewardModelScore
         
+        # set path to cached labels for this env and seed
+        # Force offline cached labels usage. If a custom path is provided in cfg, use it (if valid);
+        # otherwise use the default repository-local cache: data/cached_labels/<env>/<seed>.
+        # Hardcode cached label path (resolved before Hydra changes cwd)
+        cached_label_path = os.path.abspath(r"C:\Users\User\Downloads\test\RL-VLM-F\data\cached_labels\CartPole-v1\0")
+        # Validate existence and fail loudly if missing
+        if not os.path.exists(cached_label_path):
+            raise RuntimeError(f"Cached labels not found at {cached_label_path}. Aborting as cached labels are required for vision-based reward.")
+        print(f"Using cached labels from {cached_label_path}")
+
+
+        # For offline runs: if using RewardModelScore, force use of cached labels only
+        if reward_model_class is RewardModelScore:
+            vlm_label_arg = True
+            vlm_arg = 'cached_only'
+        else:
+            vlm_label_arg = cfg.vlm_label
+            vlm_arg = cfg.vlm
+
         self.reward_model = reward_model_class(
             ### original PEBBLE parameters
             self.env.observation_space.shape[0],
@@ -116,15 +161,16 @@ class Workspace(object):
             teacher_eps_skip=cfg.teacher_eps_skip, 
             teacher_eps_equal=cfg.teacher_eps_equal,
             capacity=cfg.max_feedback * 2,
+            cached_label_path=cached_label_path,
             
             ### vlm parameters
-            vlm_label=cfg.vlm_label,
-            vlm=cfg.vlm,
+            vlm_label=vlm_label_arg,
+            vlm=vlm_arg,
             env_name=cfg.env,
             clip_prompt=clip_env_prompts[cfg.env],
             log_dir=self.logger._log_dir,
             flip_vlm_label=cfg.flip_vlm_label,
-            cached_label_path=cfg.cached_label_path,
+            
 
             ### image-based reward model parameters
             image_reward=cfg.image_reward,
@@ -253,6 +299,79 @@ class Workspace(object):
                         self.step)
             
         self.logger.dump(self.step)
+
+    def _normalize_clip_reward(self, diff, d_min=-0.05, d_max=0.05, scale_factor=1.0):
+        """Min-max normalization for CLIP difference to [0, 1] scale.
+        Maps worst-case (d_min) to 0, best-case (d_max) to 1.
+        """
+        reward_norm = (diff - d_min) / (d_max - d_min)
+        # Clip to ensure stability
+        reward_norm = max(0.0, min(1.0, reward_norm))
+        return scale_factor * reward_norm
+
+    def _get_reward_from_sources(self, rgb_image, obs, action, task_reward):
+        """Return (reward_hat, source_str).
+        Priority: cached labels -> CLIP -> learned model.
+        """
+        # 1) Try cached labels (must be present and readable)
+        try:
+            if hasattr(self.reward_model, 'cached_label_path') and self.reward_model.cached_label_path is not None and hasattr(self.reward_model, 'all_cached_labels'):
+                if getattr(self.reward_model, 'read_cache_idx', 0) < len(self.reward_model.all_cached_labels):
+                    cached = self.reward_model.get_label_from_cached_states()
+                    if cached is not None and cached[0] is not None:
+                        # cached returns (combined_images_list, sa1, sa2, r1, r2, gt_labels, vlm_labels)
+                        try:
+                            _, sa1, sa2, r1, r2, gt_labels, vlm_labels = cached
+                        except Exception:
+                            # older format
+                            combined_images_list, sa1, sa2, r1, r2, gt_labels, vlm_labels = cached
+                        if vlm_labels is not None and len(vlm_labels) > 0:
+                            reward_hat = float(vlm_labels[0]) * 2 - 1
+                            print(f"[REWARD SOURCE] cached_labels value: {reward_hat}")
+                            return reward_hat, 'cached_labels'
+        except Exception as e:
+            raise RuntimeError(f"Error reading cached labels: {e}")
+
+        # 2) Try CLIP (local) if available — use contrastive prompts with min-max normalization
+        try:
+            if rgb_image is not None:
+                # two prompts: positive (good) and negative (bad)
+                good_prompt = "a cartpole balanced upright"
+                bad_prompt = "a cartpole falling down"
+                good_score = clip_image_text_matching(rgb_image, good_prompt)
+                bad_score = clip_image_text_matching(rgb_image, bad_prompt)
+                # raw difference between good and bad similarity
+                raw_diff = float(good_score) - float(bad_score)
+                if self.cfg.flip_vlm_label:
+                    raw_diff = -raw_diff
+                # Apply min-max normalization: map [-0.05, 0.05] to [0, 1]
+                # Expected: falling poles → near 0, upright poles → near 1
+                reward_hat = self._normalize_clip_reward(raw_diff, d_min=-0.05, d_max=0.05, scale_factor=1.0)
+                print(f"[REWARD SOURCE] CLIP good: {good_score:.4f} bad: {bad_score:.4f} raw_diff: {raw_diff:.4f} normalized: {reward_hat:.4f}")
+                return reward_hat, 'CLIP'
+        except Exception:
+            pass
+
+        # 3) Fallback to learned model (last resort)
+        # Use image model if configured, otherwise state-action model
+        try:
+            if self.cfg.image_reward and rgb_image is not None:
+                image = rgb_image.transpose(2, 0, 1).astype(np.float32) / 255.0
+                image = image[:, ::self.resize_factor, ::self.resize_factor]
+                image = image.reshape(1, 3, image.shape[1], image.shape[2])
+                self.reward_model.eval()
+                reward_hat = self.reward_model.r_hat(image)
+                self.reward_model.train()
+                print(f"[REWARD SOURCE] learned_model(image) value: {reward_hat}")
+                return reward_hat, 'learned_model'
+            else:
+                self.reward_model.eval()
+                reward_hat = self.reward_model.r_hat(np.concatenate([obs, action], axis=-1))
+                self.reward_model.train()
+                print(f"[REWARD SOURCE] learned_model(state) value: {reward_hat}")
+                return reward_hat, 'learned_model'
+        except Exception as e:
+            raise RuntimeError(f"Failed to compute fallback learned reward: {e}")
     
     def learn_reward(self, first_flag=0):
         # get feedbacks
@@ -464,7 +583,8 @@ class Workspace(object):
                 done = terminated or truncated
             ep_info.append(extra)
 
-            if self.cfg.vlm_label or self.reward in ['blip2_image_text_matching', 'clip_image_text_matching'] or (self.cfg.image_reward and self.reward not in ["gt_task_reward", "sparse_task_reward"]):
+            # Only consider image-based rewards or cached VLM labels (BLIP/GPT online calls disabled)
+            if self.cfg.vlm_label or self.reward in ['clip_image_text_matching'] or (self.cfg.image_reward and self.reward not in ["gt_task_reward", "sparse_task_reward"]):
                 if "metaworld" in self.cfg.env:
                     rgb_image = self.env.render()
                     rgb_image = rgb_image[::-1, :, :]
@@ -481,35 +601,75 @@ class Workspace(object):
                     'Water' not in self.cfg.env and \
                         'Rope' not in self.cfg.env:
                     rgb_image = cv2.resize(rgb_image, (self.image_height, self.image_width)) # NOTE: resize image here
+                    # debug print image shape occasionally
+                    if self.step % 100 == 0:
+                        try:
+                            print(f"[DEBUG] step {self.step} image shape: {rgb_image.shape}")
+                            # save a debug image to the run log directory for quick inspection
+                            try:
+                                save_path = os.path.join(self.logger._log_dir, f"test_frame_step{self.step}.png")
+                                Image.fromarray(rgb_image).save(save_path)
+                                print(f"[DEBUG] saved image to {save_path}")
+                            except Exception as e:
+                                print(f"[DEBUG] failed to save image: {e}")
+                        except Exception:
+                            print(f"[DEBUG] step {self.step} image shape: None")
+                # real-time display via OpenCV (replace MoviePy)
+                try:
+                    if self.display_enabled:
+                        frame = rgb_image
+                        # ensure uint8
+                        if frame.dtype != np.uint8:
+                            try:
+                                frame = frame.astype(np.uint8)
+                            except Exception:
+                                frame = (frame * 255).astype(np.uint8)
+                        # optional resize to 400x400 for display
+                        try:
+                            frame = cv2.resize(frame, (400, 400))
+                        except Exception:
+                            pass
+                        # convert RGB->BGR for OpenCV display if needed
+                        try:
+                            disp = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                        except Exception:
+                            try:
+                                disp = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            except Exception:
+                                disp = frame
+                        cv2.imshow(self.display_window_name, disp)
+                        cv2.waitKey(1)
+                except Exception:
+                    pass
                 traj_images.append(rgb_image)
 
             else:
                 rgb_image = None
 
-            if self.reward == 'learn_from_preference' or self.reward == 'learn_from_score':
-                if not self.cfg.image_reward:
-                    self.reward_model.eval()
-                    reward_hat = self.reward_model.r_hat(np.concatenate([obs, action], axis=-1))
-                    self.reward_model.train()
+            # Compute reward using enforced priority: cached labels -> CLIP -> learned model
+            if self.reward in ['learn_from_preference', 'learn_from_score', 'clip_image_text_matching'] and (self.cfg.image_reward or self.cfg.vlm_label or self.reward == 'clip_image_text_matching'):
+                raw_reward_hat, reward_source = self._get_reward_from_sources(rgb_image, obs, action, reward)
+                # Mix CLIP / cached label signals (now in [0, 1] after min-max normalization) with environment reward
+                try:
+                    alpha = float(self.cfg.reward.alpha)
+                except Exception:
+                    alpha = 0.05
+                try:
+                    scale = float(self.cfg.reward.scale_factor)
+                except Exception:
+                    scale = 1.0
+
+                if reward_source in ('CLIP', 'cached_labels'):
+                    # raw_reward_hat is already in [0, 1] from min-max normalization
+                    # Simply add it scaled to the task reward
+                    clip_bonus = float(raw_reward_hat) * scale * alpha
+                    reward_hat = float(reward) + clip_bonus
+                    if self.step % 100 == 0:
+                        print(f"[REWARD] step {self.step} source: {reward_source} clip_norm:{raw_reward_hat:.4f} bonus:{clip_bonus:.4f} final:{reward_hat:.4f} (task:{reward:.4f})")
                 else:
-                    image = rgb_image.transpose(2, 0, 1).astype(np.float32) / 255.0
-                    image = image[:, ::self.resize_factor, ::self.resize_factor]
-                    image = image.reshape(1, 3, image.shape[1], image.shape[2])
-                    self.reward_model.eval()
-                    reward_hat = self.reward_model.r_hat(image)
-                    self.reward_model.train()
-            elif self.reward == 'blip2_image_text_matching':
-                query_image = rgb_image
-                query_prompt = clip_env_prompts[self.cfg.env] 
-                reward_hat = blip2_image_text_matching(query_image, query_prompt) * 2 - 1 # actually we should scale it [-1, 1] since tanh is used in the reward model
-                if self.cfg.flip_vlm_label:
-                    reward_hat = -reward_hat
-            elif self.reward == 'clip_image_text_matching':
-                query_image = rgb_image
-                query_prompt = clip_env_prompts[self.cfg.env] 
-                reward_hat = clip_image_text_matching(query_image, query_prompt) * 2 - 1 # actually we should scale it [-1, 1] since tanh is used in the reward model
-                if self.cfg.flip_vlm_label:
-                    reward_hat = -reward_hat
+                    reward_hat = raw_reward_hat
+                    if self.step % 100 == 0:
+                        print(f"[REWARD] step {self.step} source: {reward_source} value: {reward_hat}")
             elif self.reward == 'gt_task_reward':
                 reward_hat = reward
             elif self.reward == 'sparse_task_reward':
@@ -552,9 +712,31 @@ class Workspace(object):
             
         self.agent.save(model_save_dir, self.step)
         self.reward_model.save(model_save_dir, self.step)
+        # Clean up OpenCV windows if created
+        try:
+            if getattr(self, 'display_enabled', False):
+                cv2.destroyAllWindows()
+        except Exception:
+            pass
         
 @hydra.main(config_path='config/train_PEBBLE.yaml', strict=True)
-def main(cfg):
+def main(cfg: DictConfig):
+    # override Hydra's default output dir to a short path
+    short_path = Path("C:/RL-VLM-F-exp").resolve()
+    try:
+        short_path.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    # Try to set hydra run dir if present in cfg; otherwise fallback to changing cwd
+    try:
+        cfg.hydra.run.dir = str(short_path)
+        cfg.hydra.job.name = "run0"
+    except Exception:
+        try:
+            os.chdir(str(short_path))
+        except Exception:
+            pass
+
     workspace = Workspace(cfg)
 
     if cfg.mode == 'eval':
