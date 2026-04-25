@@ -1,8 +1,12 @@
 defaults:
-    - agent: sac
+  - agent: sac
+  - _self_
     
 # this needs to be specified manually
 experiment: PEBBLE
+
+# Device configuration
+device: cpu
 
 # reward learning
 segment: 50
@@ -33,10 +37,17 @@ reward_schedule: 0
 num_train_steps: 1e6
 replay_buffer_capacity: ${num_train_steps}
 
+# VLM REWARD CONFIGURATION (default values, can be overridden per environment)
+vlm_reward:
+  # VLM scaling factor - multiplies raw CLIP difference
+  lambda_vlm: 30.0  # Default strong signal
+  scale_factor: 1.0
+  margin: 0.01
+  alpha: 0.1
+
 # evaluation config
 eval_frequency: 10000
 num_eval_episodes: 10
-device: cuda
 
 # logger
 log_frequency: 10000
@@ -50,7 +61,7 @@ save_video: false
 seed: 1
 
 # Environment
-env: dog_stand
+env: MountainCar-v0
 gradient_update: 1
 
 # vlm label
@@ -75,12 +86,6 @@ prompt: ???
 clip_prompt: "The green drawer is completely opened."
 reward: learn_from_preference
 
-# CLIP reward tuning (min-max normalized to [0,1], conservative defaults)
-reward:
-    scale_factor: 1.0
-    margin: 0.01
-    alpha: 0.1
-
 # load pretrained models
 reward_model_load_dir: "None"
 reward_model_score_load_dir: "None"
@@ -90,9 +95,5 @@ save_images: false
 
 # hydra configuration
 hydra:
-    name: ${env}
-    job:
-        name: run0
     run:
-        # short run dir to avoid long Windows path issues
         dir: C:/RL-VLM-F-exp

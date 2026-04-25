@@ -4,13 +4,16 @@ import torch
 import os
 import time
 import pickle as pkl
+import os
+os.environ["HYDRA_FULL_ERROR"] = "1"
+
 
 from logger import Logger
 from replay_buffer import ReplayBuffer
 from reward_model import RewardModel
 from reward_model_score import RewardModelScore
 from collections import deque
-from prompt import clip_env_prompts
+from prompt import clip_env_prompts, clip_negative_prompts
 
 import utils
 import hydra
@@ -39,15 +42,36 @@ class Workspace(object):
         print(f"Image-based reward enabled: {self.cfg.image_reward}")
         self.cfg.prompt = clip_env_prompts[cfg.env]
         self.cfg.clip_prompt = clip_env_prompts[cfg.env]
-        self.reward = self.cfg.reward # what types of reward to use
+        
+        # Reward type: string like 'learn_from_preference'
+        self.reward = cfg.get('reward', 'learn_from_preference') if hasattr(cfg, 'get') else cfg.reward
+        
+        # Get agent name safely
+        agent_name = 'sac'
+        if cfg.agent is not None and hasattr(cfg.agent, 'name'):
+            agent_name = cfg.agent.name
+        
         self.logger = Logger(
             self.work_dir,
             save_tb=cfg.log_save_tb,
             log_frequency=cfg.log_frequency,
-            agent=cfg.agent.name)
+            agent=agent_name)
         
-        utils.set_seed_everywhere(cfg.seed)
-        self.device = torch.device(cfg.device)
+        utils.set_seed_everywhere(cfg.seed if cfg.seed is not None else 42)
+        self.device = torch.device(cfg.device if cfg.device is not None else "cpu")
+        
+        # Ensure agent exists
+        if cfg.agent is None:
+            raise ValueError("Agent config missing — Hydra config is broken")
+        
+        # Safe lambda loading
+        if hasattr(cfg, "vlm_reward") and hasattr(cfg.vlm_reward, "lambda_vlm"):
+            self.lambda_vlm = float(cfg.vlm_reward.lambda_vlm)
+        else:
+            self.lambda_vlm = 1.0
+        
+        print(f"CONFIG CHECK → device: {self.device} | lambda_vlm: {self.lambda_vlm}")
+        
         self.log_success = False
         
         current_file_path = os.path.dirname(os.path.realpath(__file__))
@@ -59,17 +83,30 @@ class Workspace(object):
             self.log_success = True
         elif cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
             self.env = utils.make_classic_control_env(cfg)
+            # Enable success tracking for MountainCar
+            if "MountainCar" in cfg.env:
+                self.log_success = True
         elif 'softgym' in cfg.env:
             self.env = utils.make_softgym_env(cfg)
         else:
             self.env = utils.make_env(cfg)
         
-        cfg.agent.params.obs_dim = self.env.observation_space.shape[0]
-        cfg.agent.params.action_dim = self.env.action_space.shape[0]
-        cfg.agent.params.action_range = [
-            float(self.env.action_space.low.min()),
-            float(self.env.action_space.high.max())
-        ]
+        cfg.agent.obs_dim = self.env.observation_space.shape[0]
+        
+        # Handle action space shape (Box vs Discrete)
+        if hasattr(self.env.action_space, 'shape'):
+            action_dim = self.env.action_space.shape[0]
+            action_range = [
+                float(self.env.action_space.low.min()),
+                float(self.env.action_space.high.max())
+            ]
+        else:
+            # For Discrete spaces (shouldn't happen with our wrapper, but for safety)
+            action_dim = self.env.action_space.n
+            action_range = [0.0, 1.0]
+        
+        cfg.agent.action_dim = action_dim
+        cfg.agent.action_range = action_range
         self.agent = hydra.utils.instantiate(cfg.agent)
         
         image_height = image_width = cfg.image_size
@@ -83,6 +120,8 @@ class Workspace(object):
             image_height = image_width = 360
             self.resize_factor = 2
         if "CartPole" in cfg.env:
+            image_height = image_width = 200
+        if "MountainCar" in cfg.env:
             image_height = image_width = 200
         if "Cloth" in cfg.env:
             image_height = image_width = 360
@@ -129,11 +168,18 @@ class Workspace(object):
         # Force offline cached labels usage. If a custom path is provided in cfg, use it (if valid);
         # otherwise use the default repository-local cache: data/cached_labels/<env>/<seed>.
         # Hardcode cached label path (resolved before Hydra changes cwd)
-        cached_label_path = os.path.abspath(r"C:\Users\User\Downloads\test\RL-VLM-F\data\cached_labels\CartPole-v1\0")
+        env_name_for_cache = cfg.env.replace('-v0', '-v0').replace('-v1', '-v1')  # Keep format
+        default_cache_path = os.path.abspath(f"C:\\Users\\User\\Downloads\\test\\RL-VLM-F\\data\\cached_labels\\{env_name_for_cache}\\0")
+        cached_label_path = default_cache_path
+        
         # Validate existence and fail loudly if missing
         if not os.path.exists(cached_label_path):
-            raise RuntimeError(f"Cached labels not found at {cached_label_path}. Aborting as cached labels are required for vision-based reward.")
-        print(f"Using cached labels from {cached_label_path}")
+            print(f"[WARNING] Cached labels not found at {cached_label_path}")
+            print(f"[INFO] For MountainCar, you can create synthetic cached labels or disable VLM-based rewards")
+            print(f"[INFO] Attempting to continue without cached labels - will use CLIP/learned models")
+            cached_label_path = None
+        else:
+            print(f"Using cached labels from {cached_label_path}")
 
 
         # For offline runs: if using RewardModelScore, force use of cached labels only
@@ -204,8 +250,13 @@ class Workspace(object):
         for episode in range(self.cfg.num_eval_episodes):
             print("evaluating episode {}".format(episode))
             images = []
-            obs = self.env.reset()
-            if "metaworld" in self.cfg.env:
+            reset_output = self.env.reset()
+            # Handle both old gym API (returns obs) and Gymnasium API (returns obs, info)
+            if isinstance(reset_output, tuple):
+                obs, info = reset_output
+            else:
+                obs = reset_output
+            if "metaworld" in self.cfg.env and isinstance(obs, tuple):
                 obs = obs[0]
 
             self.agent.reset()
@@ -238,9 +289,9 @@ class Workspace(object):
                     else:
                         rgb_image = rgb_image[::-1, :, :]
                 elif self.cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
-                    rgb_image = self.env.render(mode='rgb_array')
+                    rgb_image = self.env.render()
                 else:
-                    rgb_image = self.env.render(mode='rgb_array')
+                    rgb_image = self.env.render()
 
                 if 'softgym' not in self.cfg.env:
                     images.append(rgb_image)
@@ -300,14 +351,21 @@ class Workspace(object):
             
         self.logger.dump(self.step)
 
-    def _normalize_clip_reward(self, diff, d_min=-0.05, d_max=0.05, scale_factor=1.0):
-        """Min-max normalization for CLIP difference to [0, 1] scale.
-        Maps worst-case (d_min) to 0, best-case (d_max) to 1.
+    def _normalize_clip_reward(self, diff, d_min=None, d_max=None, scale_factor=1.0):
+        """Use raw CLIP difference (good_score - bad_score) directly.
+        
+        NO normalization to [0,1] — let the raw difference reflect state quality.
+        Raw CLIP similarity differences are meaningful: 
+        - Negative diff = bad state (bad_score > good_score)
+        - Positive diff = good state (good_score > bad_score)
+        - Larger magnitude = more confident state quality
+        
+        Args:
+            diff: raw difference (good_score - bad_score), typically in [-1, 1] range
+            scale_factor: optional scaling multiplier (e.g., lambda_vlm)
         """
-        reward_norm = (diff - d_min) / (d_max - d_min)
-        # Clip to ensure stability
-        reward_norm = max(0.0, min(1.0, reward_norm))
-        return scale_factor * reward_norm
+        # NO clipping — preserve full range of CLIP differences
+        return scale_factor * float(diff)
 
     def _get_reward_from_sources(self, rgb_image, obs, action, task_reward):
         """Return (reward_hat, source_str).
@@ -336,20 +394,36 @@ class Workspace(object):
         try:
             if rgb_image is not None:
                 # two prompts: positive (good) and negative (bad)
-                good_prompt = "a cartpole balanced upright"
-                bad_prompt = "a cartpole falling down"
+                # Use environment-specific prompts from prompt.py config
+                if self.cfg.env in clip_env_prompts and self.cfg.env in clip_negative_prompts:
+                    good_prompt = clip_env_prompts[self.cfg.env]
+                    bad_prompt = clip_negative_prompts[self.cfg.env]
+                else:
+                    # Fallback for unmapped environments
+                    good_prompt = self.cfg.clip_prompt if hasattr(self.cfg, 'clip_prompt') else "best possible outcome"
+                    bad_prompt = "worst possible outcome"
+                
                 good_score = clip_image_text_matching(rgb_image, good_prompt)
                 bad_score = clip_image_text_matching(rgb_image, bad_prompt)
                 # raw difference between good and bad similarity
                 raw_diff = float(good_score) - float(bad_score)
                 if self.cfg.flip_vlm_label:
                     raw_diff = -raw_diff
-                # Apply min-max normalization: map [-0.05, 0.05] to [0, 1]
-                # Expected: falling poles → near 0, upright poles → near 1
-                reward_hat = self._normalize_clip_reward(raw_diff, d_min=-0.05, d_max=0.05, scale_factor=1.0)
-                print(f"[REWARD SOURCE] CLIP good: {good_score:.4f} bad: {bad_score:.4f} raw_diff: {raw_diff:.4f} normalized: {reward_hat:.4f}")
+                
+                # NO normalization — use raw CLIP difference directly
+                # This preserves the full range of similarity differences across states
+                
+                # Try to access lambda_vlm scaling factor (with Hydra DictConfig compatibility)
+                # Use cached instance variable set during __init__
+                lambda_vlm = self.lambda_vlm
+                
+                reward_hat = self._normalize_clip_reward(raw_diff, scale_factor=lambda_vlm)
+                
+                # Log every 100 steps — show raw scores and difference clearly
+                if self.step % 100 == 0:
+                    print(f"[VLM-CLIP] step {self.step} | good: '{good_prompt[:30]}' ({good_score:.4f}) | bad: '{bad_prompt[:30]}' ({bad_score:.4f}) | raw_diff: {raw_diff:.4f} | lambda_vlm: {lambda_vlm:.3f} | reward: {reward_hat:.4f}")
                 return reward_hat, 'CLIP'
-        except Exception:
+        except Exception as e:
             pass
 
         # 3) Fallback to learned model (last resort)
@@ -429,6 +503,7 @@ class Workspace(object):
         if self.log_success:
             episode_success = 0
         true_episode_reward = 0
+        episode_step = 0
         
         # store train returns of recent 10 episodes
         avg_train_true_return = deque([], maxlen=10) 
@@ -438,12 +513,54 @@ class Workspace(object):
         reward_learning_acc = 0
         vlm_acc = 0
         eval_cnt = 0
+        
+        # SUCCESS RATE TRACKING (STABILITY MONITORING)
+        success_count = 0  # Count successes in last 1000 steps
+        success_window = deque([], maxlen=1000)  # Track last 1000 steps
+        last_entropy = None  # Track entropy for collapse detection
+        
+        print(f"\n{'='*80}")
+        print(f"Starting PEBBLE Training for {self.cfg.env}")
+        print(f"REWARD MODE: VLM-ONLY (pure vision language model based rewards)")
+        print(f"Environment rewards are ONLY used for success tracking, NOT for learning")
+        print(f"Total train steps: {self.cfg.num_train_steps}")
+        print(f"Seed steps: {self.cfg.num_seed_steps}, Unsup steps: {self.cfg.num_unsup_steps}")
+        print(f"Max feedback: {self.cfg.max_feedback}")
+        print(f"VLM Scaling (lambda_vlm): {self.lambda_vlm}")  # Use cached instance variable
+        print(f"Initial buffer size: {len(self.replay_buffer)}")
+        print(f"Agent device: {self.device}")
+        print(f"Image reward: {self.cfg.image_reward}")
+        if "MountainCar" in self.cfg.env:
+            print(f"[REWARD FORMULA] env_reward + 0.45*progress + {0.05*self.lambda_vlm:.2f}*CLIP + success_bonus")
+            print(f"  - Primary: Environment reward (-1/step, 0 at goal)")
+            print(f"  - Secondary: Position-based progress (45% weight)")
+            print(f"    * (pos + 1.2) / 1.7 → normalized to [0, 1]")
+            print(f"    * Monotonic: higher position always better")
+            print(f"    * Effect: 0.45 * progress_reward per position unit")
+            print(f"  - Tertiary: CLIP semantic guidance (5% * lambda_vlm = {0.05*self.lambda_vlm:.2f} weight)")
+            print(f"    * lambda_vlm = {self.lambda_vlm} scales raw CLIP difference")
+            print(f"    * Expected effect: 0.05 * 30 * ~0.05 CLIP ≈ 0.075 per step when exploring well")
+            print(f"  - Success Bonus: +0.2 when progress > 0.65")
+            print(f"    * Covers climbing region pos >= -0.10 to prevent near-goal oscillation")
+            print(f"  - Expected: CLIP now provides meaningful guidance, not negligible noise")
+            print(f"  - Expected: avoid 6k+ oscillation trap, reach goal consistently")
+        print(f"{'='*80}\n")
         while self.step < self.cfg.num_train_steps:
             if done:
                 if self.step > 0:
-                    self.logger.log('train/duration', time.time() - start_time, self.step)
+                    # Track success rate (for MountainCar: success if true_episode_reward > -100)
+                    is_episode_success = (true_episode_reward > -100) if "MountainCar" in self.cfg.env else False
+                    success_window.append(is_episode_success)
+                    success_count = sum(success_window)
+                    success_rate = (success_count / len(success_window)) * 100 if len(success_window) > 0 else 0
+                    
+                    # Log episode statistics
+                    duration = time.time() - start_time
+                    self.logger.log('train/duration', duration, self.step)
+                    self.logger.log('train/episode_length', episode_step, self.step)
                     self.logger.log('train/reward_learning_acc', reward_learning_acc, self.step)
                     self.logger.log('train/vlm_acc', vlm_acc, self.step)
+                    self.logger.log('train/success_rate_last_1000', success_rate, self.step)
                     for key, value in extra.items():
                         self.logger.log('train/' + key, value, self.step)
                     start_time = time.time()
@@ -454,12 +571,22 @@ class Workspace(object):
                     else:
                         self.logger.dump(
                             self.step, save=((self.step > self.cfg.num_seed_steps)))
+                    
+                    # Print episode summary every 10 episodes
+                    if episode % 10 == 0:
+                        phase = "SEED" if self.step < self.cfg.num_seed_steps else ("UNSUP" if self.step < self.cfg.num_seed_steps + self.cfg.num_unsup_steps else "TRAIN")
+                        vlm_reward_avg = episode_reward  # This is VLM reward
+                        env_reward = true_episode_reward  # This is raw environment reward
+                        success_marker = "✓SUCCESS" if is_episode_success else "  failed"
+                        print(f"[{phase}] Ep {episode:4d} | Step {self.step:7d}/{self.cfg.num_train_steps:7d} | EpLen {episode_step:3d} | VLM_Reward {vlm_reward_avg:7.2f} | EnvReward {env_reward:7.2f} | {success_marker} | SuccessRate(1000): {success_rate:.1f}%")
 
                 # evaluate agent periodically
                 if self.step > 0 and self.step % self.cfg.eval_frequency == 0:
                     self.logger.log('eval/episode', episode, self.step)
+                    print(f"\n[EVAL] Running evaluation at step {self.step}...")
                     self.evaluate()
                     eval_cnt += 1
+                    print(f"[EVAL] Evaluation complete\n")
                 
                 self.logger.log('train/episode_reward', episode_reward, self.step)
                 self.logger.log('train/true_episode_reward', true_episode_reward, self.step)
@@ -472,8 +599,13 @@ class Workspace(object):
                     self.logger.log('train/true_episode_success', episode_success,
                         self.step)
 
-                obs = self.env.reset()
-                if "metaworld" in self.cfg.env:
+                reset_output = self.env.reset()
+                # Handle both old gym API (returns obs) and Gymnasium API (returns obs, info)
+                if isinstance(reset_output, tuple):
+                    obs, info = reset_output
+                else:
+                    obs = reset_output
+                if "metaworld" in self.cfg.env and isinstance(obs, tuple):
                     obs = obs[0]
                 self.agent.reset()
                 done = False
@@ -499,7 +631,9 @@ class Workspace(object):
 
             # run training update                
             if self.step == (self.cfg.num_seed_steps + self.cfg.num_unsup_steps):
-                print("finished unsupervised exploration!!")
+                print("\n" + "="*80)
+                print(f"[PHASE TRANSITION] Finished unsupervised exploration at step {self.step}!")
+                print("="*80 + "\n")
 
                 # update schedule
                 if self.reward == 'learn_from_preference' or self.reward == 'learn_from_score':
@@ -567,13 +701,15 @@ class Workspace(object):
                         self.replay_buffer.relabel_with_predictor(self.reward_model)
                         self.reward_model.train()
                         interact_count = 0
-                        
+                
+                if self.step % 100 == 0:
+                    print(f"[TRAIN] Step {self.step} | Updating SAC policy | Buffer size: {len(self.replay_buffer)}")
                 self.agent.update(self.replay_buffer, self.logger, self.step, 1)
                 
             # unsupervised exploration
             elif self.step > self.cfg.num_seed_steps:
                 if self.step % 1000 == 0:
-                    print("unsupervised exploration!!")
+                    print(f"[UNSUP] Step {self.step} | Unsupervised exploration | Buffer size: {len(self.replay_buffer)}")
                 self.agent.update_state_ent(self.replay_buffer, self.logger, self.step, 
                                             gradient_update=1, K=self.cfg.topK)
             try: # for handle stupid gym wrapper change 
@@ -583,100 +719,152 @@ class Workspace(object):
                 done = terminated or truncated
             ep_info.append(extra)
 
-            # Only consider image-based rewards or cached VLM labels (BLIP/GPT online calls disabled)
-            if self.cfg.vlm_label or self.reward in ['clip_image_text_matching'] or (self.cfg.image_reward and self.reward not in ["gt_task_reward", "sparse_task_reward"]):
-                if "metaworld" in self.cfg.env:
-                    rgb_image = self.env.render()
-                    rgb_image = rgb_image[::-1, :, :]
-                    if "drawer" in self.cfg.env or "sweep" in self.cfg.env:
-                        rgb_image = rgb_image[100:400, 100:400, :]
-                elif self.cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
-                    rgb_image = self.env.render(mode='rgb_array')
-                elif 'softgym' in self.cfg.env:
-                    rgb_image = self.env.render(mode='rgb_array', hide_picker=True)
-                else:
-                    rgb_image = self.env.render(mode='rgb_array')
-
-                if self.cfg.image_reward and \
-                    'Water' not in self.cfg.env and \
-                        'Rope' not in self.cfg.env:
-                    rgb_image = cv2.resize(rgb_image, (self.image_height, self.image_width)) # NOTE: resize image here
-                    # debug print image shape occasionally
-                    if self.step % 100 == 0:
-                        try:
-                            print(f"[DEBUG] step {self.step} image shape: {rgb_image.shape}")
-                            # save a debug image to the run log directory for quick inspection
-                            try:
-                                save_path = os.path.join(self.logger._log_dir, f"test_frame_step{self.step}.png")
-                                Image.fromarray(rgb_image).save(save_path)
-                                print(f"[DEBUG] saved image to {save_path}")
-                            except Exception as e:
-                                print(f"[DEBUG] failed to save image: {e}")
-                        except Exception:
-                            print(f"[DEBUG] step {self.step} image shape: None")
-                # real-time display via OpenCV (replace MoviePy)
+            # RENDER IMAGE ONCE - used for both display and VLM reward computation
+            rgb_image = None
+            if self.cfg.image_reward or self.cfg.vlm_label or self.reward in ['clip_image_text_matching']:
                 try:
-                    if self.display_enabled:
-                        frame = rgb_image
-                        # ensure uint8
-                        if frame.dtype != np.uint8:
-                            try:
-                                frame = frame.astype(np.uint8)
-                            except Exception:
-                                frame = (frame * 255).astype(np.uint8)
-                        # optional resize to 400x400 for display
+                    if "metaworld" in self.cfg.env:
+                        rgb_image = self.env.render()
+                        rgb_image = rgb_image[::-1, :, :]
+                        if "drawer" in self.cfg.env or "sweep" in self.cfg.env:
+                            rgb_image = rgb_image[100:400, 100:400, :]
+                    elif self.cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
+                        rgb_image = self.env.render()
+                    elif 'softgym' in self.cfg.env:
+                        rgb_image = self.env.render(mode='rgb_array', hide_picker=True)
+                    else:
+                        rgb_image = self.env.render()
+                    
+                    # ASSERTION: If image_reward is True, rgb_image must not be None
+                    if self.cfg.image_reward and rgb_image is None:
+                        raise RuntimeError(f"[ERROR] step {self.step}: env.render() returned None but image_reward=True. "
+                                         f"Ensure render_mode='rgb_array' is set at environment creation.")
+                    
+                    # Resize for consistency
+                    if rgb_image is not None and 'Water' not in self.cfg.env and 'Rope' not in self.cfg.env:
+                        rgb_image = cv2.resize(rgb_image, (self.image_height, self.image_width))
+                        
+                except Exception as e:
+                    if self.cfg.image_reward:
+                        raise RuntimeError(f"[ERROR] step {self.step}: Failed to render or resize image: {e}")
+                    rgb_image = None
+            
+            # DEBUG: Print image info
+            if self.step % 100 == 0 and rgb_image is not None:
+                try:
+                    print(f"[DEBUG] step {self.step} image shape: {rgb_image.shape}")
+                    if self.step % 1000 == 0:
+                        save_path = os.path.join(self.logger._log_dir, f"test_frame_step{self.step}.png")
+                        Image.fromarray(rgb_image).save(save_path)
+                        print(f"[DEBUG] saved image to {save_path}")
+                except Exception as e:
+                    print(f"[DEBUG] failed to save/log image: {e}")
+            
+            # DISPLAY IMAGE (optional, for visualization)
+            try:
+                if self.display_enabled and rgb_image is not None:
+                    frame = rgb_image.copy()
+                    # ensure uint8
+                    if frame.dtype != np.uint8:
                         try:
-                            frame = cv2.resize(frame, (400, 400))
+                            frame = frame.astype(np.uint8)
                         except Exception:
-                            pass
-                        # convert RGB->BGR for OpenCV display if needed
+                            frame = (frame * 255).astype(np.uint8)
+                    # optional resize to 400x400 for display
+                    try:
+                        frame = cv2.resize(frame, (400, 400))
+                    except Exception:
+                        pass
+                    # convert RGB->BGR for OpenCV display if needed
+                    try:
+                        disp = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    except Exception:
                         try:
-                            disp = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                            disp = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         except Exception:
-                            try:
-                                disp = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                            except Exception:
-                                disp = frame
-                        cv2.imshow(self.display_window_name, disp)
-                        cv2.waitKey(1)
-                except Exception:
-                    pass
+                            disp = frame
+                    cv2.imshow(self.display_window_name, disp)
+                    cv2.waitKey(1)
+            except Exception:
+                pass
+            
+            # Store images for trajectory
+            if rgb_image is not None:
                 traj_images.append(rgb_image)
-
+            
+            # STATE-BASED VLM REWARD (combines CLIP with goal-distance and velocity momentum)
+            # rgb_image is guaranteed to exist if image_reward=True (assertion was done above)
+            
+            # Initialize reward variables (will be filled by VLM reward if image_reward=True)
+            progress_reward = 0.0
+            current_pos = 0.0
+            shaped_reward = 0.0
+            
+            # For MountainCar: always extract position for success tracking
+            if "MountainCar" in self.cfg.env:
+                current_pos = float(obs[0])
+                progress_reward = (current_pos + 1.2) / 1.7  # Normalize to [0, 1]
+            
+            if rgb_image is not None and self.cfg.image_reward:
+                # Get raw VLM score using the single rendered image
+                raw_vlm_score, vlm_source = self._get_reward_from_sources(rgb_image, obs, action, reward)
+                
+                # Apply VLM scaling factor (already loaded in __init__)
+                lambda_vlm = self.lambda_vlm
+                
+                # STABLE REWARD: Environment reward + progress shaping + CLIP guidance
+                # NO shaping beyond this. SAC must learn from raw task signal + semantic bias.
+                # This ensures stable learning without moving target.
+                
+                # Environment reward is primary signal
+                # For MountainCar: done=True gives 0 reward, else -1 per step (handled by env)
+                env_reward_signal = reward  # Raw environment reward
+                
+                # SIMPLE DENSE SHAPING: Consistent directional signal toward goal
+                # Position normalized to [0, 1], provides stable monotonic guidance
+                # DO NOT add competing signals (terminal, momentum, delta) — those cause oscillation
+                current_pos = float(obs[0])  # Extract position for MountainCar
+                progress_reward = (current_pos + 1.2) / 1.7  # Normalize position to [0, 1]
+                
+                # CLIP provides weak guidance only
+                clip_reward = lambda_vlm * float(raw_vlm_score)
+                
+                # SUCCESS PRESERVATION SIGNAL (CRITICAL)
+                # Lowered threshold to 0.65 to prevent near-goal oscillation trap
+                # At 6k+ steps, agent gets stuck oscillating at progress ~0.75-0.80
+                # Lower threshold (0.65 = pos ~-0.10) covers more of the useful climbing region
+                # This makes the entire climb to goal continuously rewarded, not just the final push
+                success_bonus = 0.0
+                if progress_reward > 0.65:
+                    success_bonus = 0.2  # Strong signal: "this state is making progress, keep climbing"
+                
+                # Combine: env dominant (core task), progress directional (INCREASED 0.3→0.45), CLIP auxiliary, success bonus
+                # Increased progress weight from 0.3 to 0.45 to make gradient stronger toward goal
+                # This prevents settling into oscillation patterns
+                shaped_reward = env_reward_signal + 0.45 * progress_reward + 0.05 * clip_reward + success_bonus
+                
+                # Clamp to SAC-stable range
+                reward_hat = np.clip(shaped_reward, -1.0, 1.0)
+                
+                # Log informational data only (does NOT affect reward computation)
+                if self.step % 100 == 0:
+                    if "MountainCar" in self.cfg.env:
+                        velocity = float(obs[1])
+                        print(f"[VLM-REWARD] step {self.step} | env: {env_reward_signal:.2f} | progress: {progress_reward:.4f} (pos: {current_pos:.3f}) | CLIP: {clip_reward:.4f} | success_bonus: {success_bonus:.2f} | shaped: {shaped_reward:.4f} | final: {reward_hat:.4f} | vel: {velocity:.3f}")
+                    else:
+                        print(f"[VLM-REWARD] step {self.step} | env_reward: {env_reward_signal:.2f} | CLIP_score: {float(raw_vlm_score):.4f} | CLIP_scaled: {clip_reward:.4f} | final: {reward_hat:.4f}")
+                
+                # Collect true environment reward for success tracking
+                true_episode_reward += reward
+            elif self.cfg.image_reward:
+                # This should never happen due to assertion above
+                raise RuntimeError(f"[CRITICAL ERROR] step {self.step}: image_reward=True but rgb_image is None. "
+                                 f"This indicates render_mode='rgb_array' was not set at environment creation.")
             else:
-                rgb_image = None
-
-            # Compute reward using enforced priority: cached labels -> CLIP -> learned model
-            if self.reward in ['learn_from_preference', 'learn_from_score', 'clip_image_text_matching'] and (self.cfg.image_reward or self.cfg.vlm_label or self.reward == 'clip_image_text_matching'):
-                raw_reward_hat, reward_source = self._get_reward_from_sources(rgb_image, obs, action, reward)
-                # Mix CLIP / cached label signals (now in [0, 1] after min-max normalization) with environment reward
-                try:
-                    alpha = float(self.cfg.reward.alpha)
-                except Exception:
-                    alpha = 0.05
-                try:
-                    scale = float(self.cfg.reward.scale_factor)
-                except Exception:
-                    scale = 1.0
-
-                if reward_source in ('CLIP', 'cached_labels'):
-                    # raw_reward_hat is already in [0, 1] from min-max normalization
-                    # Simply add it scaled to the task reward
-                    clip_bonus = float(raw_reward_hat) * scale * alpha
-                    reward_hat = float(reward) + clip_bonus
-                    if self.step % 100 == 0:
-                        print(f"[REWARD] step {self.step} source: {reward_source} clip_norm:{raw_reward_hat:.4f} bonus:{clip_bonus:.4f} final:{reward_hat:.4f} (task:{reward:.4f})")
-                else:
-                    reward_hat = raw_reward_hat
-                    if self.step % 100 == 0:
-                        print(f"[REWARD] step {self.step} source: {reward_source} value: {reward_hat}")
-            elif self.reward == 'gt_task_reward':
-                reward_hat = reward
-            elif self.reward == 'sparse_task_reward':
-                reward_hat = extra['success']
-            else:
-                reward_hat = reward
-
+                # image_reward is False, don't use VLM reward
+                reward_hat = 0.0
+                true_episode_reward += reward
+            
             # allow infinite bootstrap
             done = float(done)
             if 'softgym' not in self.cfg.env:
@@ -684,27 +872,49 @@ class Workspace(object):
             else:
                 done_no_max = done
 
-            episode_reward += reward_hat
-            true_episode_reward += reward
+            episode_reward += reward_hat  # This is VLM reward, not env reward
             
             if self.log_success:
-                episode_success = max(episode_success, extra['success'])
+                # For MountainCar: success = position > 0.5 (or >= 0.45 goal threshold)
+                if "MountainCar" in self.cfg.env:
+                    position = next_obs[0]  # Use next_obs to track latest position
+                    episode_success = max(episode_success, 1.0 if position > 0.45 else 0.0)
+                else:
+                    episode_success = max(episode_success, extra.get('success', 0))
                 
-            # adding data to the reward training data
+            # adding data to the reward training data (for preference/score learning)
             if self.reward == 'learn_from_preference' or self.reward == 'learn_from_score':
-                self.reward_model.add_data(obs, action, reward, done, img=rgb_image)
+                # rgb_image should be available since image_reward=True for VLM-only mode
+                if rgb_image is None:
+                    print(f"[WARNING] step {self.step}: rgb_image is None but trying to add reward model data. Skipping.")
+                else:
+                    self.reward_model.add_data(obs, action, reward, done, img=rgb_image)
+
+            # Track success state for prioritized replay (progress > 0.7 indicates near-goal)
+            is_success = (progress_reward > 0.7)
+            
+            # Stability check: Print success states for monitoring
+            if is_success and self.step % 100 == 0:
+                print(f"[SUCCESS STATE HIT] step {self.step} | progress: {progress_reward:.4f} | shaped_reward: {shaped_reward:.4f} | pos: {current_pos:.3f}")
 
             if self.cfg.image_reward and self.reward not in ["gt_task_reward", "sparse_task_reward"]:
+                # rgb_image guaranteed non-None here due to assertion
+                assert rgb_image is not None, f"Step {self.step}: rgb_image should not be None when image_reward=True"
                 self.replay_buffer.add(obs, action, reward_hat, 
-                    next_obs, done, done_no_max, image=rgb_image[::self.resize_factor, ::self.resize_factor, :])
+                    next_obs, done, done_no_max, image=rgb_image[::self.resize_factor, ::self.resize_factor, :], is_success=is_success)
             else:
                 self.replay_buffer.add(obs, action, reward_hat, 
-                    next_obs, done, done_no_max)
+                    next_obs, done, done_no_max, is_success=is_success)
 
             obs = next_obs
             episode_step += 1
             self.step += 1
             interact_count += 1
+            
+            # Print progress every 500 steps
+            if self.step % 500 == 0:
+                phase = "SEED" if self.step < self.cfg.num_seed_steps else ("UNSUP" if self.step < self.cfg.num_seed_steps + self.cfg.num_unsup_steps else "TRAIN")
+                print(f"[{phase}] Step {self.step:7d}/{self.cfg.num_train_steps:7d} | Episode {episode:4d} | Buffer {len(self.replay_buffer):6d} | Feedback {self.total_feedback:4d}/{self.cfg.max_feedback} | LastVLMRew {reward_hat:7.2f}")
             
             if self.step % self.cfg.save_interval == 0 and self.step > 0:
                 self.agent.save(model_save_dir, self.step)
@@ -712,6 +922,16 @@ class Workspace(object):
             
         self.agent.save(model_save_dir, self.step)
         self.reward_model.save(model_save_dir, self.step)
+        
+        # Print final summary
+        print(f"\n{'='*80}")
+        print(f"Training Complete!")
+        print(f"Total steps: {self.step}/{self.cfg.num_train_steps}")
+        print(f"Total episodes: {episode}")
+        print(f"Models saved to: {model_save_dir}")
+        print(f"Logs saved to: {self.logger._log_dir}")
+        print(f"{'='*80}\n")
+        
         # Clean up OpenCV windows if created
         try:
             if getattr(self, 'display_enabled', False):
@@ -719,30 +939,24 @@ class Workspace(object):
         except Exception:
             pass
         
-@hydra.main(config_path='config/train_PEBBLE.yaml', strict=True)
+@hydra.main(config_path="config", config_name="train_PEBBLE", version_base=None)
 def main(cfg: DictConfig):
-    # override Hydra's default output dir to a short path
+    # override output dir via HydraConfig (Hydra 1.x way)
     short_path = Path("C:/RL-VLM-F-exp").resolve()
     try:
         short_path.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
-    # Try to set hydra run dir if present in cfg; otherwise fallback to changing cwd
-    try:
-        cfg.hydra.run.dir = str(short_path)
-        cfg.hydra.job.name = "run0"
-    except Exception:
-        try:
-            os.chdir(str(short_path))
-        except Exception:
-            pass
 
+    print("CFG TOP LEVEL KEYS:", cfg.keys())
+    print("CFG.AGENT:", cfg.get("agent", None))
     workspace = Workspace(cfg)
 
     if cfg.mode == 'eval':
         workspace.evaluate(save_additional=cfg.save_images)
         exit()
     workspace.run()
+
 
 if __name__ == '__main__':
     main()

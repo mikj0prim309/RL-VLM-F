@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
-import gym
+import gymnasium as gym
 import os
 import random
 import math
@@ -9,7 +9,7 @@ import math
 # import metaworld.envs.mujoco.env_dict as _env_dict
 from moviepy.editor import ImageSequenceClip
 from collections import deque
-from gym.wrappers.time_limit import TimeLimit
+from gymnasium.wrappers import TimeLimit
 from rlkit.envs.wrappers import NormalizedBoxEnv
 from collections import deque
 from skimage.util.shape import view_as_windows
@@ -17,6 +17,61 @@ from torch import nn
 from torch import distributions as pyd
 # from softgym.registered_env import env_arg_dict, SOFTGYM_ENVS
 # from softgym.utils.normalized_env import normalize
+
+
+class DiscreteToBoxActionWrapper(gym.Wrapper):
+    """Wraps Discrete action space to Box for continuous action agent.
+    
+    MountainCar has Discrete(3) actions: {0=left, 1=no-op, 2=right}
+    Maps continuous [-1, 1] output to discrete actions:
+      - action < -0.33 -> 0 (left)
+      - -0.33 <= action < 0.33 -> 1 (no-op)
+      - action >= 0.33 -> 2 (right)
+    """
+    
+    def __init__(self, env):
+        super().__init__(env)
+        # Convert discrete action space to continuous Box space
+        self.discrete_action_space = self.env.action_space
+        self.action_space = gym.spaces.Box(
+            low=-1.0, high=1.0, shape=(1,), dtype=np.float32
+        )
+        # Explicitly preserve observation_space from wrapped env
+        self.observation_space = self.env.observation_space
+        self._max_episode_steps = 200  # MountainCar has 200 step horizon
+    
+    def _continuous_to_discrete(self, action):
+        """Map continuous action [-1, 1] to discrete {0, 1, 2}."""
+        if isinstance(action, np.ndarray):
+            action = action.item()
+        if action < -0.33:
+            return 0  # left
+        elif action < 0.33:
+            return 1  # no-op
+        else:
+            return 2  # right
+    
+    def step(self, action):
+        # Convert continuous to discrete
+        discrete_action = self._continuous_to_discrete(action)
+        # Step with discrete action
+        try:
+            obs, reward, terminated, truncated, info = self.env.step(discrete_action)
+            done = terminated or truncated
+        except:
+            # Gym API fallback
+            obs, reward, done, info = self.env.step(discrete_action)
+        return obs, reward, done, False, info
+    
+    def reset(self, seed=None, options=None):
+        try:
+            obs, info = self.env.reset(seed=seed, options=options)
+        except:
+            # Gym API fallback
+            obs = self.env.reset()
+            info = {}
+        return obs, info
+
     
 def make_softgym_env(cfg):
     env_name = cfg.env.replace('softgym_','')
@@ -29,10 +84,19 @@ def make_classic_control_env(cfg):
     if "CartPole" in cfg.env:
         from envs.cartpole import CartPoleEnv
         env = CartPoleEnv()
+        env = TimeLimit(NormalizedBoxEnv(env), env.horizon)
+    elif "MountainCar" in cfg.env:
+        # Use Gymnasium MountainCar with continuous action wrapper
+        try:
+            env = gym.make('MountainCar-v0', render_mode='rgb_array')
+        except:
+            raise RuntimeError("Failed to create MountainCar-v0 environment. Ensure gymnasium is installed.")
+        # Wrap to convert discrete -> continuous for agent compatibility
+        env = DiscreteToBoxActionWrapper(env)
     else:
         raise NotImplementedError
     
-    return TimeLimit(NormalizedBoxEnv(env), env.horizon)
+    return env
 
 
 def tie_weights(src, trg):

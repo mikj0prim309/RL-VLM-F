@@ -10,9 +10,9 @@ import numpy as np
 import pygame
 from pygame import gfxdraw
 
-import gym
-from gym import spaces, logger
-from gym.utils import seeding
+import gymnasium as gym
+from gymnasium import spaces, logger
+from gymnasium.utils import seeding
 
 
 class CartPoleEnv(gym.Env[np.ndarray, Union[int, np.ndarray]]):

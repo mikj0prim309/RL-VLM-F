@@ -7,10 +7,26 @@ clip_env_prompts = {
     "metaworld_soccer-v2": "The soccer ball is in the goal.", # not solved, there is reward issue
 
     "CartPole-v1": "pole vertically upright on top of the cart.",
+    "MountainCar-v0": "a car reaching the top of a hill.",
     
     "softgym_RopeFlattenEasy": "The blue rope is straightened.",
     "softgym_PassWater": "The container, which holds water, is as close to the red circle as possible without causing too many water droplets to spill.",
     "softgym_ClothFoldDiagonal": "The cloth is folded diagonally from top left corner to bottom right corner.",
+}
+
+# Negative prompts for CLIP contrastive learning
+clip_negative_prompts = {
+    "metaworld_sweep-into-v2": "The green cube is far away from the hole.",
+    "metaworld_drawer-open-v2": "The drawer is closed.",
+    "metaworld_door-open-v2": "The safe door is closed.",
+    "metaworld_soccer-v2": "The soccer ball is far from the goal.",
+
+    "CartPole-v1": "the pole is falling down and the cart is tipped over.",
+    "MountainCar-v0": "a car stuck at the bottom of a valley.",
+    
+    "softgym_RopeFlattenEasy": "The blue rope is tangled.",
+    "softgym_PassWater": "The container is far from the red circle.",
+    "softgym_ClothFoldDiagonal": "The cloth is crumpled and not folded.",
 }
 
 # what RL-VLM-F uses
@@ -20,6 +36,7 @@ goal_env_prompts = {
     "metaworld_door-open-v2": "to open the safe door", # let's try the flipped version.
     "metaworld_soccer-v2": "to move the soccer ball into the goal", # not solved, there is reward issue
     "CartPole-v1": "to balance the brown pole on the black cart to be upright",
+    "MountainCar-v0": "to drive a car up to the top of a hill",
     "softgym_RopeFlattenEasy": "to straighten the blue rope",
     "softgym_PassWater": "to move the container, which holds water, to be as close to the red circle as possible without causing too many water droplets to spill",
     "softgym_ClothFoldDiagonal": "to fold the cloth diagonally from top left corner to bottom right corner",

@@ -17,6 +17,7 @@ class ReplayBuffer(object):
         self.rewards = np.empty((capacity, 1), dtype=np.float32)
         self.not_dones = np.empty((capacity, 1), dtype=np.float32)
         self.not_dones_no_max = np.empty((capacity, 1), dtype=np.float32)
+        self.success_flags = np.empty((capacity, 1), dtype=np.float32)  # Track successful states
         self.window = window
         self.store_image = store_image
         if self.store_image:
@@ -29,7 +30,7 @@ class ReplayBuffer(object):
     def __len__(self):
         return self.capacity if self.full else self.idx
 
-    def add(self, obs, action, reward, next_obs, done, done_no_max, image=None):
+    def add(self, obs, action, reward, next_obs, done, done_no_max, image=None, is_success=False):
         np.copyto(self.obses[self.idx], obs)
         np.copyto(self.actions[self.idx], action)
         np.copyto(self.rewards[self.idx], reward)
@@ -43,6 +44,10 @@ class ReplayBuffer(object):
             self.not_dones_no_max[self.idx] = 0.0 if bool(done_no_max) else 1.0
         except Exception:
             self.not_dones_no_max[self.idx] = 1.0
+        
+        # Store success flag for prioritized sampling
+        self.success_flags[self.idx] = 1.0 if is_success else 0.0
+        
         if image is not None and self.store_image:
             # ensure image is uint8 and the expected shape
             img = image
@@ -122,9 +127,37 @@ class ReplayBuffer(object):
         torch.cuda.empty_cache()
             
     def sample(self, batch_size):
-        idxs = np.random.randint(0,
-                                 self.capacity if self.full else self.idx,
-                                 size=batch_size)
+        # PRIORITIZED REPLAY: 70% normal + 30% success transitions
+        # This prevents agent from forgetting how to succeed
+        max_idx = self.capacity if self.full else self.idx
+        
+        # Find success and normal indices
+        success_idxs = np.where(self.success_flags[:max_idx, 0] > 0.5)[0]
+        normal_idxs = np.where(self.success_flags[:max_idx, 0] <= 0.5)[0]
+        
+        # Calculate split: 70% normal, 30% success
+        num_success = max(1, int(batch_size * 0.3))  # At least 1
+        num_normal = batch_size - num_success
+        
+        # Sample from each group
+        if len(success_idxs) > 0:
+            success_sample = np.random.choice(success_idxs, size=min(num_success, len(success_idxs)), replace=True)
+        else:
+            success_sample = np.array([], dtype=np.int64)
+        
+        if len(normal_idxs) > 0:
+            normal_sample = np.random.choice(normal_idxs, size=min(num_normal, len(normal_idxs)), replace=True)
+        else:
+            normal_sample = np.array([], dtype=np.int64)
+        
+        # Combine and shuffle
+        idxs = np.concatenate([normal_sample, success_sample])
+        np.random.shuffle(idxs)
+        
+        # If we don't have enough success samples, pad with random samples
+        if len(idxs) < batch_size:
+            padding = np.random.randint(0, max_idx, size=batch_size - len(idxs))
+            idxs = np.concatenate([idxs, padding])
 
         obses = torch.as_tensor(self.obses[idxs], device=self.device).float()
         actions = torch.as_tensor(self.actions[idxs], device=self.device)
