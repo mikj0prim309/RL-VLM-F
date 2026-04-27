@@ -302,7 +302,7 @@ class Workspace(object):
                     episode_success = max(episode_success, extra.get('success', 0))
                     
                 t_idx += 1
-                if self.cfg.mode == 'eval' and t_idx > 50:
+                if self.cfg.mode == 'eval' and t_idx > 350:
                     break
                     
             all_ep_infos.append(ep_info)
@@ -549,7 +549,9 @@ class Workspace(object):
             if done:
                 if self.step > 0:
                     # Track success rate (for MountainCar: success if true_episode_reward > -100)
-                    is_episode_success = (true_episode_reward > -100) if "MountainCar" in self.cfg.env else False
+                    # Current code:
+                    is_episode_success = float(next_obs[0] >= 0.45) if "MountainCar" in self.cfg.env else False
+                
                     success_window.append(is_episode_success)
                     success_count = sum(success_window)
                     success_rate = (success_count / len(success_window)) * 100 if len(success_window) > 0 else 0
@@ -657,7 +659,7 @@ class Workspace(object):
                     
                     # relabel buffer
                     self.reward_model.eval()
-                    self.replay_buffer.relabel_with_predictor(self.reward_model)
+                    # self.replay_buffer.relabel_with_predictor(self.reward_model)
                     self.reward_model.train()
 
                 # reset Q due to unsuperivsed exploration
@@ -698,7 +700,7 @@ class Workspace(object):
                             
                         reward_learning_acc, vlm_acc = self.learn_reward()
                         self.reward_model.eval()
-                        self.replay_buffer.relabel_with_predictor(self.reward_model)
+                       # self.replay_buffer.relabel_with_predictor(self.reward_model)
                         self.reward_model.train()
                         interact_count = 0
                 
@@ -827,7 +829,7 @@ class Workspace(object):
                 progress_reward = (current_pos + 1.2) / 1.7  # Normalize position to [0, 1]
                 
                 # CLIP provides weak guidance only
-                clip_reward = lambda_vlm * float(raw_vlm_score)
+                clip_reward = float(raw_vlm_score)
                 
                 # SUCCESS PRESERVATION SIGNAL (CRITICAL)
                 # Lowered threshold to 0.65 to prevent near-goal oscillation trap
@@ -841,14 +843,19 @@ class Workspace(object):
                 # Combine: env dominant (core task), progress directional (INCREASED 0.3→0.45), CLIP auxiliary, success bonus
                 # Increased progress weight from 0.3 to 0.45 to make gradient stronger toward goal
                 # This prevents settling into oscillation patterns
-                print(f"[DEBUG-OBS] obs={obs}, obs.shape={obs.shape if hasattr(obs, 'shape') else len(obs)}")
                 # VELOCITY REWARD: reward momentum-building behavior CLIP can't see
-                current_vel = float(next_obs[1])  # USE next_obs, not obs
-                velocity_reward = abs(current_vel) * 3.0
+                current_vel = float(next_obs[1])
+                abs_vel = abs(current_vel)
 
-                shaped_reward = env_reward_signal + (progress_reward - 0.5) * 0.9 + velocity_reward + 0.05 * clip_reward + success_bonus
-                # Tighter clip = smaller Q-values = less divergence
-                reward_hat = np.clip(shaped_reward, -1.0, 1.0)
+# If velocity is very low (parking), punish or zero out static rewards
+                movement_multiplier = 1.0 if abs_vel > 0.005 else 0.0 
+
+# New Formula:
+                velocity_reward = abs_vel * 40.0 # Increased from 25 to 40
+                static_signals = (progress_reward * 0.5) + (0.05 * clip_reward) # Lowered progress weight
+
+                shaped_reward = (static_signals * movement_multiplier) + velocity_reward + success_bonus # Tighter clip = smaller Q-values = less divergence
+                reward_hat = np.clip(shaped_reward, -0.5, 0.5)
                 
                 # Log informational data only (does NOT affect reward computation)
                 if self.step % 100 == 0:
