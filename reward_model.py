@@ -474,16 +474,15 @@ class RewardModel:
         return np.mean(ensemble_acc)
     
     def get_queries(self, mb_size=20):
-        len_traj, max_len = len(self.inputs[0]), len(self.inputs)
-        
-        if len(self.inputs[-1]) < len_traj:
-            max_len = max_len - 1
-        
-        # get train traj
-        train_inputs = np.array(self.inputs[:max_len])
-        train_targets = np.array(self.targets[:max_len])
+        len_traj = len(self.inputs[0])
+# Filter to only full-length trajectories to avoid inhomogeneous array shapes
+        valid_idx = [i for i in range(len(self.inputs)) if len(self.inputs[i]) == len_traj]
+        max_len = len(valid_idx)
+# get train traj
+        train_inputs = np.array([self.inputs[i] for i in valid_idx])
+        train_targets = np.array([self.targets[i] for i in valid_idx])
         if self.vlm_label or self.image_reward:
-            train_images = np.array(self.img_inputs[:max_len])
+            train_images = np.array([self.img_inputs[i] for i in valid_idx])
             if 'Cloth' in self.env_name:
                 train_images = train_images.squeeze(1)
 

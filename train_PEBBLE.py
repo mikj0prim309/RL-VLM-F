@@ -299,7 +299,7 @@ class Workspace(object):
                 episode_reward += reward
                 true_episode_reward += reward
                 if self.log_success:
-                    episode_success = max(episode_success, extra['success'])
+                    episode_success = max(episode_success, extra.get('success', 0))
                     
                 t_idx += 1
                 if self.cfg.mode == 'eval' and t_idx > 50:
@@ -531,7 +531,7 @@ class Workspace(object):
         print(f"Agent device: {self.device}")
         print(f"Image reward: {self.cfg.image_reward}")
         if "MountainCar" in self.cfg.env:
-            print(f"[REWARD FORMULA] env_reward + 0.45*progress + {0.05*self.lambda_vlm:.2f}*CLIP + success_bonus")
+            print(f"[REWARD FORMULA] env_reward + 0.9*(progress-0.5) + 3.0*|vel| + {0.05*self.lambda_vlm:.2f}*CLIP + success_bonus | clip=[-1,1]")
             print(f"  - Primary: Environment reward (-1/step, 0 at goal)")
             print(f"  - Secondary: Position-based progress (45% weight)")
             print(f"    * (pos + 1.2) / 1.7 → normalized to [0, 1]")
@@ -753,10 +753,10 @@ class Workspace(object):
             if self.step % 100 == 0 and rgb_image is not None:
                 try:
                     print(f"[DEBUG] step {self.step} image shape: {rgb_image.shape}")
-                    if self.step % 1000 == 0:
-                        save_path = os.path.join(self.logger._log_dir, f"test_frame_step{self.step}.png")
-                        Image.fromarray(rgb_image).save(save_path)
-                        print(f"[DEBUG] saved image to {save_path}")
+#                    if self.step % 1000 == 0:
+#                        save_path = os.path.join(self.logger._log_dir, f"test_frame_step{self.step}.png")
+#                        Image.fromarray(rgb_image).save(save_path)
+#                        print(f"[DEBUG] saved image to {save_path}")
                 except Exception as e:
                     print(f"[DEBUG] failed to save/log image: {e}")
             
@@ -841,16 +841,20 @@ class Workspace(object):
                 # Combine: env dominant (core task), progress directional (INCREASED 0.3→0.45), CLIP auxiliary, success bonus
                 # Increased progress weight from 0.3 to 0.45 to make gradient stronger toward goal
                 # This prevents settling into oscillation patterns
-                shaped_reward = env_reward_signal + 0.45 * progress_reward + 0.05 * clip_reward + success_bonus
-                
-                # Clamp to SAC-stable range
+                print(f"[DEBUG-OBS] obs={obs}, obs.shape={obs.shape if hasattr(obs, 'shape') else len(obs)}")
+                # VELOCITY REWARD: reward momentum-building behavior CLIP can't see
+                current_vel = float(next_obs[1])  # USE next_obs, not obs
+                velocity_reward = abs(current_vel) * 3.0
+
+                shaped_reward = env_reward_signal + (progress_reward - 0.5) * 0.9 + velocity_reward + 0.05 * clip_reward + success_bonus
+                # Tighter clip = smaller Q-values = less divergence
                 reward_hat = np.clip(shaped_reward, -1.0, 1.0)
                 
                 # Log informational data only (does NOT affect reward computation)
                 if self.step % 100 == 0:
                     if "MountainCar" in self.cfg.env:
-                        velocity = float(obs[1])
-                        print(f"[VLM-REWARD] step {self.step} | env: {env_reward_signal:.2f} | progress: {progress_reward:.4f} (pos: {current_pos:.3f}) | CLIP: {clip_reward:.4f} | success_bonus: {success_bonus:.2f} | shaped: {shaped_reward:.4f} | final: {reward_hat:.4f} | vel: {velocity:.3f}")
+                        velocity = float(next_obs[1])
+                        print(f"[VLM-REWARD] step {self.step} | env: {env_reward_signal:.2f} | progress: {progress_reward:.4f} (pos: {current_pos:.3f}) | vel: {velocity:.4f} | vel_rew: {velocity_reward:.4f} | CLIP: {clip_reward:.4f} | bonus: {success_bonus:.2f} | shaped: {shaped_reward:.4f} | final: {reward_hat:.4f}")
                     else:
                         print(f"[VLM-REWARD] step {self.step} | env_reward: {env_reward_signal:.2f} | CLIP_score: {float(raw_vlm_score):.4f} | CLIP_scaled: {clip_reward:.4f} | final: {reward_hat:.4f}")
                 

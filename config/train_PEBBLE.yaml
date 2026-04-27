@@ -6,7 +6,7 @@ defaults:
 experiment: PEBBLE
 
 # Device configuration
-device: cpu
+device: cuda
 
 # reward learning
 segment: 50
