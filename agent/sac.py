@@ -257,6 +257,11 @@ class SACAgent(Agent):
                 logger.log('train_alpha/value', self.alpha, step)
             alpha_loss.backward()
             self.log_alpha_optimizer.step()
+            # Entropy floor — prevent policy collapse
+            self.log_alpha.data = torch.max(
+                self.log_alpha.data,
+                torch.tensor(np.log(0.5)).to(self.device)
+            )
             
     def update(self, replay_buffer, logger, step, gradient_update=1):
         for index in range(gradient_update):

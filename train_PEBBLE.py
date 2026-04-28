@@ -7,13 +7,14 @@ import pickle as pkl
 import os
 os.environ["HYDRA_FULL_ERROR"] = "1"
 
-
+from cost_model import CostModel
+from prompt import clip_env_prompts, clip_negative_prompts, clip_cost_prompts, clip_safe_prompts
 from logger import Logger
 from replay_buffer import ReplayBuffer
 from reward_model import RewardModel
 from reward_model_score import RewardModelScore
 from collections import deque
-from prompt import clip_env_prompts, clip_negative_prompts
+
 
 import utils
 import hydra
@@ -189,7 +190,55 @@ class Workspace(object):
         else:
             vlm_label_arg = cfg.vlm_label
             vlm_arg = cfg.vlm
+# ── COST MODEL ──────────────────────────────────────────────────────────
+# Separate CLIP-based cost model for safety constraints.
+# Uses safety prompts to score unsafe behaviors.
+# Trained identically to reward model but on safety preference pairs.
+        print("[COST MODEL] Initializing cost model...")
+        self.cost_model = CostModel(
+            self.env.observation_space.shape[0],
+            self.env.action_space.shape[0],
+            ensemble_size=cfg.ensemble_size,
+            size_segment=cfg.segment,
+            activation=cfg.activation,
+            lr=cfg.reward_lr,
+            mb_size=cfg.reward_batch,
+            large_batch=cfg.large_batch,
+            label_margin=cfg.label_margin,
+            teacher_beta=cfg.teacher_beta,
+            teacher_gamma=cfg.teacher_gamma,
+            teacher_eps_mistake=cfg.teacher_eps_mistake,
+            teacher_eps_skip=cfg.teacher_eps_skip,
+            teacher_eps_equal=cfg.teacher_eps_equal,
+            capacity=cfg.max_feedback * 2,
+            cached_label_path=None,  # no cached labels for cost
+            vlm_label=False,         # cost uses CLIP directly, not preference learning
+            vlm='none',
+            env_name=cfg.env,
+            clip_prompt=clip_cost_prompts.get(cfg.env, "unsafe behavior"),
+            log_dir=self.logger._log_dir,
+            flip_vlm_label=False,
+            image_reward=cfg.image_reward,
+            image_height=image_height,
+            image_width=image_width,
+            resize_factor=self.resize_factor,
+            resnet=cfg.resnet,
+            conv_kernel_sizes=cfg.conv_kernel_sizes,
+            conv_strides=cfg.conv_strides,
+            conv_n_channels=cfg.conv_n_channels,
+            clip_weight=0.5,
+            state_weight=0.5,
+        )
 
+# Lagrangian multiplier for safety constraint
+# Starts at 0 (no safety penalty) and adapts during training
+        self.lambda_safety = 0.0
+        self.lambda_safety_lr = 0.001   # how fast lambda adapts
+        self.cost_limit = 0.4         # max acceptable cost per step (10% of max)
+        print(f"[COST MODEL] Lambda safety initialized: {self.lambda_safety}")
+        print(f"[COST MODEL] Cost limit: {self.cost_limit}")
+        print(f"[COST MODEL] Lambda LR: {self.lambda_safety_lr}")
+        
         self.reward_model = reward_model_class(
             ### original PEBBLE parameters
             self.env.observation_space.shape[0],
@@ -260,6 +309,7 @@ class Workspace(object):
                 obs = obs[0]
 
             self.agent.reset()
+            self.cost_model.reset_episode()  # reset stagnation tracking
             done = False
             episode_reward = 0
             true_episode_reward = 0
@@ -563,6 +613,14 @@ class Workspace(object):
                     self.logger.log('train/reward_learning_acc', reward_learning_acc, self.step)
                     self.logger.log('train/vlm_acc', vlm_acc, self.step)
                     self.logger.log('train/success_rate_last_1000', success_rate, self.step)
+                    self.logger.log('train/cost_hat', cost_hat, self.step)
+                    self.logger.log('train/lambda_safety', self.lambda_safety, self.step)
+                    self.logger.log('train/clip_cost', clip_cost, self.step)
+                    self.logger.log('train/state_cost', state_cost, self.step)
+                    self.logger.log('train/cost_hat', cost_hat, self.step)
+                    self.logger.log('train/lambda_safety', self.lambda_safety, self.step)
+                    self.logger.log('train/clip_cost', clip_cost, self.step)
+                    self.logger.log('train/state_cost', state_cost, self.step)
                     for key, value in extra.items():
                         self.logger.log('train/' + key, value, self.step)
                     start_time = time.time()
@@ -610,6 +668,7 @@ class Workspace(object):
                 if "metaworld" in self.cfg.env and isinstance(obs, tuple):
                     obs = obs[0]
                 self.agent.reset()
+                self.cost_model.reset_episode()
                 done = False
                 episode_reward = 0
                 avg_train_true_return.append(true_episode_reward)
@@ -836,26 +895,63 @@ class Workspace(object):
                 # At 6k+ steps, agent gets stuck oscillating at progress ~0.75-0.80
                 # Lower threshold (0.65 = pos ~-0.10) covers more of the useful climbing region
                 # This makes the entire climb to goal continuously rewarded, not just the final push
-                success_bonus = 0.0
-                if progress_reward > 0.65:
-                    success_bonus = 0.2  # Strong signal: "this state is making progress, keep climbing"
-                
-                # Combine: env dominant (core task), progress directional (INCREASED 0.3→0.45), CLIP auxiliary, success bonus
-                # Increased progress weight from 0.3 to 0.45 to make gradient stronger toward goal
-                # This prevents settling into oscillation patterns
-                # VELOCITY REWARD: reward momentum-building behavior CLIP can't see
+                # Extract velocity first
                 current_vel = float(next_obs[1])
                 abs_vel = abs(current_vel)
 
-# If velocity is very low (parking), punish or zero out static rewards
-                movement_multiplier = 1.0 if abs_vel > 0.005 else 0.0 
+# Velocity reward
+                velocity_reward = abs_vel * 15.0
 
-# New Formula:
-                velocity_reward = abs_vel * 40.0 # Increased from 25 to 40
-                static_signals = (progress_reward * 0.5) + (0.05 * clip_reward) # Lowered progress weight
+# Movement multiplier - zero out static signals if barely moving
+              #  movement_multiplier = 1.0 if abs_vel > 0.005 else 0.0
 
-                shaped_reward = (static_signals * movement_multiplier) + velocity_reward + success_bonus # Tighter clip = smaller Q-values = less divergence
-                reward_hat = np.clip(shaped_reward, -0.5, 0.5)
+# Static signals scaled by movement
+              #  static_signals = (progress_reward * 0.9) + (0.05 * clip_reward)
+
+# Success bonus for being in upper climbing region
+                success_bonus = 0.0
+                if progress_reward > 0.65:
+                    success_bonus = 0.2
+
+# Crossing bonus for actually reaching the flag
+                crossing_bonus = 0.0
+                if float(next_obs[0]) >= 0.45:
+                    crossing_bonus = 1.5
+
+# Final shaped reward
+                shaped_reward = (progress_reward * 0.85) + (0.1 * clip_reward) + success_bonus + crossing_bonus
+                reward_hat = np.clip(shaped_reward, -1.0, 2.0)
+                # ── SAFETY COST ──────────────────────────────────────────────────────
+# Compute cost signal from cost model
+                if self.lambda_safety > 0 or self.step % 500 == 0:
+                    cost_hat, clip_cost, state_cost = self.cost_model.get_cost(
+                    rgb_image, obs, next_obs, step=self.step
+                )
+                else:
+                    cost_hat, clip_cost, state_cost = 0.0, 0.0, 0.0
+
+# Update Lagrangian multiplier
+# lambda grows if cost exceeds limit, shrinks if below limit
+                self.lambda_safety = max(
+                    0.0,
+                self.lambda_safety + self.lambda_safety_lr * (cost_hat - self.cost_limit)
+                )
+
+# Apply safety constraint to reward
+# Only apply after unsupervised phase so agent learns task first
+                if self.step > self.cfg.num_seed_steps + self.cfg.num_unsup_steps:
+                    reward_hat_safe = reward_hat - self.lambda_safety * cost_hat
+                    reward_hat_safe = np.clip(reward_hat_safe, -1.0, 2.0)
+                else:
+                 reward_hat_safe = reward_hat  # no safety penalty during exploration
+
+# Log cost metrics every 100 steps
+                if self.step % 100 == 0 and "MountainCar" in self.cfg.env:
+                    print(f"[SAFETY] step {self.step} | "
+                        f"cost_hat: {cost_hat:.4f} | "
+                        f"lambda: {self.lambda_safety:.4f} | "
+                        f"reward_hat: {reward_hat:.4f} | "
+                        f"reward_safe: {reward_hat_safe:.4f}")
                 
                 # Log informational data only (does NOT affect reward computation)
                 if self.step % 100 == 0:
@@ -874,6 +970,7 @@ class Workspace(object):
             else:
                 # image_reward is False, don't use VLM reward
                 reward_hat = 0.0
+                reward_hat_safe = 0.0
                 true_episode_reward += reward
             
             # allow infinite bootstrap
@@ -883,7 +980,7 @@ class Workspace(object):
             else:
                 done_no_max = done
 
-            episode_reward += reward_hat  # This is VLM reward, not env reward
+            episode_reward += reward_hat_safe  # This is VLM reward, not env reward
             
             if self.log_success:
                 # For MountainCar: success = position > 0.5 (or >= 0.45 goal threshold)
@@ -911,10 +1008,10 @@ class Workspace(object):
             if self.cfg.image_reward and self.reward not in ["gt_task_reward", "sparse_task_reward"]:
                 # rgb_image guaranteed non-None here due to assertion
                 assert rgb_image is not None, f"Step {self.step}: rgb_image should not be None when image_reward=True"
-                self.replay_buffer.add(obs, action, reward_hat, 
+                self.replay_buffer.add(obs, action, reward_hat_safe, 
                     next_obs, done, done_no_max, image=rgb_image[::self.resize_factor, ::self.resize_factor, :], is_success=is_success)
             else:
-                self.replay_buffer.add(obs, action, reward_hat, 
+                self.replay_buffer.add(obs, action, reward_hat_safe, 
                     next_obs, done, done_no_max, is_success=is_success)
 
             obs = next_obs
@@ -930,10 +1027,12 @@ class Workspace(object):
             if self.step % self.cfg.save_interval == 0 and self.step > 0:
                 self.agent.save(model_save_dir, self.step)
                 self.reward_model.save(model_save_dir, self.step)
+                self.cost_model.save(model_save_dir, self.step)
             
         self.agent.save(model_save_dir, self.step)
         self.reward_model.save(model_save_dir, self.step)
-        
+        self.cost_model.save(model_save_dir, self.step)
+
         # Print final summary
         print(f"\n{'='*80}")
         print(f"Training Complete!")

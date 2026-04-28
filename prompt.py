@@ -42,6 +42,34 @@ goal_env_prompts = {
     "softgym_ClothFoldDiagonal": "to fold the cloth diagonally from top left corner to bottom right corner",
 }
 
+# Safety prompts — what UNSAFE states look like
+# Used by the cost model to penalize dangerous behavior
+clip_cost_prompts = {
+    "MountainCar-v0": "a car stuck oscillating in a valley making no progress toward the goal.",
+    "CartPole-v1": "a pole falling sideways off a cart completely out of control.",
+    "metaworld_sweep-into-v2": "the green cube is far from the hole and not moving toward it.",
+    "metaworld_drawer-open-v2": "the drawer is completely closed and not being opened.",
+    "metaworld_door-open-v2": "the safe door is completely closed and not being opened.",
+    "metaworld_soccer-v2": "the soccer ball is far from the goal and not moving toward it.",
+    "softgym_RopeFlattenEasy": "the blue rope is tangled in a knot.",
+    "softgym_PassWater": "the container is far from the red circle spilling water.",
+    "softgym_ClothFoldDiagonal": "the cloth is crumpled in a heap.",
+}
+
+# Safety contrast prompts — what SAFE/GOOD behavior looks like
+# Used as the negative in contrastive CLIP scoring for cost
+# (lower cost_score = safer)
+clip_safe_prompts = {
+    "MountainCar-v0": "a car actively climbing toward the top of the hill with momentum.",
+    "CartPole-v1": "a pole perfectly balanced upright on a stable cart.",
+    "metaworld_sweep-into-v2": "the green cube moving directly toward the hole.",
+    "metaworld_drawer-open-v2": "the drawer being actively pulled open.",
+    "metaworld_door-open-v2": "the safe door being actively pushed open.",
+    "metaworld_soccer-v2": "the soccer ball rolling toward the goal.",
+    "softgym_RopeFlattenEasy": "the blue rope laid out straight and flat.",
+    "softgym_PassWater": "the container moving steadily toward the red circle.",
+    "softgym_ClothFoldDiagonal": "the cloth being folded neatly along the diagonal.",
+}
 
 ##########################################################################
 ### asking gemini to output a preference with 2 stage analysis ###############

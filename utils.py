@@ -38,7 +38,7 @@ class DiscreteToBoxActionWrapper(gym.Wrapper):
         )
         # Explicitly preserve observation_space from wrapped env
         self.observation_space = self.env.observation_space
-        self._max_episode_steps = 350  # MountainCar has 350 step horizon
+        self._max_episode_steps = 999  # MountainCar has 999 step horizon
     
     def _continuous_to_discrete(self, action):
         """Map continuous action [-1, 1] to discrete {0, 1, 2}."""
@@ -89,7 +89,7 @@ def make_classic_control_env(cfg):
         # Use Gymnasium MountainCar with continuous action wrapper
         try:
             env = gym.make('MountainCarContinuous-v0', render_mode='rgb_array')
-            env._max_episode_steps = 350  # Ensure correct horizon
+            env._max_episode_steps = 999  # Ensure correct horizon
         except:
             raise RuntimeError("Failed to create MountainCar-v0 environment. Ensure gymnasium is installed.")
         # Wrap to convert discrete -> continuous for agent compatibility

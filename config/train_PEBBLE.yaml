@@ -17,7 +17,7 @@ num_interact: 5000
 reward_lr: 0.0003
 reward_batch: 128
 # reward_update: 200
-reward_update: 5 # for soccer
+reward_update: 50 
 feed_type: 0
 reset_update: 100
 topK: 5
