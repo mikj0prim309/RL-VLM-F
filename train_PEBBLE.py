@@ -566,7 +566,7 @@ class Workspace(object):
         
         # SUCCESS RATE TRACKING (STABILITY MONITORING)
         success_count = 0  # Count successes in last 1000 steps
-        success_window = deque([], maxlen=1000)  # Track last 1000 steps
+        success_window = deque([], maxlen=100)  # Track last 100 steps
         last_entropy = None  # Track entropy for collapse detection
         
         print(f"\n{'='*80}")
@@ -600,7 +600,7 @@ class Workspace(object):
                 if self.step > 0:
                     # Track success rate (for MountainCar: success if true_episode_reward > -100)
                     # Current code:
-                    is_episode_success = float(next_obs[0] >= 0.45) if "MountainCar" in self.cfg.env else False
+                    is_episode_success = (1.0 if episode_success > 0 else 0.0) if "MountainCar" in self.cfg.env else False
                 
                     success_window.append(is_episode_success)
                     success_count = sum(success_window)
