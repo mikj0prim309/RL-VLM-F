@@ -8,6 +8,8 @@ clip_env_prompts = {
 
     "CartPole-v1": "pole vertically upright on top of the cart.",
     "MountainCar-v0": "a car reaching the top of a hill.",
+    "LunarLanderContinuous-v3": "a rocket landing smoothly and upright on the landing pad",
+
     
     "softgym_RopeFlattenEasy": "The blue rope is straightened.",
     "softgym_PassWater": "The container, which holds water, is as close to the red circle as possible without causing too many water droplets to spill.",
@@ -23,6 +25,8 @@ clip_negative_prompts = {
 
     "CartPole-v1": "the pole is falling down and the cart is tipped over.",
     "MountainCar-v0": "a car stuck at the bottom of a valley.",
+    "LunarLanderContinuous-v3": "a rocket crashing or falling out of control",
+
     
     "softgym_RopeFlattenEasy": "The blue rope is tangled.",
     "softgym_PassWater": "The container is far from the red circle.",
@@ -54,6 +58,8 @@ clip_cost_prompts = {
     "softgym_RopeFlattenEasy": "the blue rope is tangled in a knot.",
     "softgym_PassWater": "the container is far from the red circle spilling water.",
     "softgym_ClothFoldDiagonal": "the cloth is crumpled in a heap.",
+    "LunarLanderContinuous-v3": "a rocket tilting dangerously, crashing, or out of control",
+
 }
 
 # Safety contrast prompts — what SAFE/GOOD behavior looks like
@@ -69,6 +75,7 @@ clip_safe_prompts = {
     "softgym_RopeFlattenEasy": "the blue rope laid out straight and flat.",
     "softgym_PassWater": "the container moving steadily toward the red circle.",
     "softgym_ClothFoldDiagonal": "the cloth being folded neatly along the diagonal.",
+    "LunarLanderContinuous-v3": "a rocket descending steadily and upright toward the landing pad",
 }
 
 ##########################################################################

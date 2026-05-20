@@ -82,10 +82,9 @@ class Workspace(object):
         if 'metaworld' in cfg.env:
             self.env = utils.make_metaworld_env(cfg)
             self.log_success = True
-        elif cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
+        elif cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0","LunarLanderContinuous-v3"]:
             self.env = utils.make_classic_control_env(cfg)
-            # Enable success tracking for MountainCar
-            if "MountainCar" in cfg.env:
+            if "MountainCar" in cfg.env or "LunarLander" in cfg.env:
                 self.log_success = True
         elif 'softgym' in cfg.env:
             self.env = utils.make_softgym_env(cfg)
@@ -126,6 +125,8 @@ class Workspace(object):
             image_height = image_width = 200
         if "Cloth" in cfg.env:
             image_height = image_width = 360
+        if "LunarLander" in cfg.env:
+            image_height = image_width = 200 
             
         self.image_height = image_height
         self.image_width = image_width
@@ -600,8 +601,12 @@ class Workspace(object):
                 if self.step > 0:
                     # Track success rate (for MountainCar: success if true_episode_reward > -100)
                     # Current code:
-                    is_episode_success = (1.0 if episode_success > 0 else 0.0) if "MountainCar" in self.cfg.env else False
-                
+                    if "MountainCar" in self.cfg.env:
+                        is_episode_success = 1.0 if episode_success > 0 else 0.0
+                    elif "LunarLander" in self.cfg.env:
+                        is_episode_success = 1.0 if episode_success > 0 else 0.0
+                    else:
+                        is_episode_success = False    
                     success_window.append(is_episode_success)
                     success_count = sum(success_window)
                     success_rate = (success_count / len(success_window)) * 100 if len(success_window) > 0 else 0
@@ -865,62 +870,60 @@ class Workspace(object):
             if "MountainCar" in self.cfg.env:
                 current_pos = float(obs[0])
                 progress_reward = (current_pos + 1.2) / 1.7  # Normalize to [0, 1]
-            
+
             if rgb_image is not None and self.cfg.image_reward:
-                # Get raw VLM score using the single rendered image
                 raw_vlm_score, vlm_source = self._get_reward_from_sources(rgb_image, obs, action, reward)
-                
-                # Apply VLM scaling factor (already loaded in __init__)
                 lambda_vlm = self.lambda_vlm
-                
-                # STABLE REWARD: Environment reward + progress shaping + CLIP guidance
-                # NO shaping beyond this. SAC must learn from raw task signal + semantic bias.
-                # This ensures stable learning without moving target.
-                
-                # Environment reward is primary signal
-                # For MountainCar: done=True gives 0 reward, else -1 per step (handled by env)
-                env_reward_signal = reward  # Raw environment reward
-                
-                # SIMPLE DENSE SHAPING: Consistent directional signal toward goal
-                # Position normalized to [0, 1], provides stable monotonic guidance
-                # DO NOT add competing signals (terminal, momentum, delta) — those cause oscillation
-                current_pos = float(obs[0])  # Extract position for MountainCar
-                progress_reward = (current_pos + 1.2) / 1.7  # Normalize position to [0, 1]
-                
-                # CLIP provides weak guidance only
+                env_reward_signal = reward
                 clip_reward = float(raw_vlm_score)
-                
-                # SUCCESS PRESERVATION SIGNAL (CRITICAL)
-                # Lowered threshold to 0.65 to prevent near-goal oscillation trap
-                # At 6k+ steps, agent gets stuck oscillating at progress ~0.75-0.80
-                # Lower threshold (0.65 = pos ~-0.10) covers more of the useful climbing region
-                # This makes the entire climb to goal continuously rewarded, not just the final push
-                # Extract velocity first
-                current_vel = float(next_obs[1])
-                abs_vel = abs(current_vel)
 
-# Velocity reward
-                velocity_reward = abs_vel * 15.0
+                if "MountainCar" in self.cfg.env:
+                    current_pos = float(obs[0])
+                    progress_reward = (current_pos + 1.2) / 1.7
+                    current_vel = float(next_obs[1])
+                    abs_vel = abs(current_vel)
+                    velocity_reward = abs_vel * 15.0
+                    success_bonus = 0.0
+                    if progress_reward > 0.65:
+                        success_bonus = 0.2
+                    crossing_bonus = 0.0
+                    if float(next_obs[0]) >= 0.45:
+                        crossing_bonus = 1.5
+                    shaped_reward = (progress_reward * 0.85) + (0.1 * clip_reward) + success_bonus + crossing_bonus
+                    reward_hat = np.clip(shaped_reward, -1.0, 2.0)
 
-# Movement multiplier - zero out static signals if barely moving
-              #  movement_multiplier = 1.0 if abs_vel > 0.005 else 0.0
+                elif "LunarLander" in self.cfg.env:
+                    # LunarLander obs: [x, y, vx, vy, angle, angular_vel, left_leg, right_leg]
+                    y_pos = float(obs[1])
+                    vy = float(obs[3])
+                    angle = float(obs[4])
+                    left_leg = float(obs[6])
+                    right_leg = float(obs[7])
 
-# Static signals scaled by movement
-              #  static_signals = (progress_reward * 0.9) + (0.05 * clip_reward)
+                    # Reward for being upright and near ground
+                    upright_bonus = max(0.0, 1.0 - abs(angle) / 0.5)  # 1.0 when straight, 0 at 30deg tilt
 
-# Success bonus for being in upper climbing region
-                success_bonus = 0.0
-                if progress_reward > 0.65:
-                    success_bonus = 0.2
+                    # Reward for descending slowly (vy slightly negative is good)
+                    descent_bonus = 0.0
+                    if -0.5 < vy < 0.1:
+                        descent_bonus = 0.3  # controlled descent
 
-# Crossing bonus for actually reaching the flag
-                crossing_bonus = 0.0
-                if float(next_obs[0]) >= 0.45:
-                    crossing_bonus = 1.5
+                    # Reward for legs touching (landing)
+                    leg_bonus = (left_leg + right_leg) * 0.5  # 0 to 1
 
-# Final shaped reward
-                shaped_reward = (progress_reward * 0.85) + (0.1 * clip_reward) + success_bonus + crossing_bonus
-                reward_hat = np.clip(shaped_reward, -1.0, 2.0)
+                    # CLIP provides weak semantic guidance
+                    clip_component = 0.05 * clip_reward
+
+                    shaped_reward = (0.4 * upright_bonus) + descent_bonus + (0.3 * leg_bonus) + clip_component
+                    reward_hat = np.clip(shaped_reward, -1.0, 2.0)
+
+                    # Update progress_reward for logging (use y proximity to ground as proxy)
+                    progress_reward = max(0.0, 1.0 - y_pos)  # closer to ground = higher
+
+                else:
+                    # Generic fallback
+                    shaped_reward = clip_reward
+                    reward_hat = np.clip(shaped_reward, -1.0, 2.0)
                 # ── SAFETY COST ──────────────────────────────────────────────────────
 # Compute cost signal from cost model
                 if self.lambda_safety > 0 or self.step % 500 == 0:
@@ -946,8 +949,8 @@ class Workspace(object):
                  reward_hat_safe = reward_hat  # no safety penalty during exploration
 
 # Log cost metrics every 100 steps
-                if self.step % 100 == 0 and "MountainCar" in self.cfg.env:
-                    print(f"[SAFETY] step {self.step} | "
+                if self.step % 100 == 0 and ("MountainCar" in self.cfg.env or "LunarLander" in self.cfg.env):
+                        print(f"[SAFETY] step {self.step} | "
                         f"cost_hat: {cost_hat:.4f} | "
                         f"lambda: {self.lambda_safety:.4f} | "
                         f"reward_hat: {reward_hat:.4f} | "
@@ -958,8 +961,10 @@ class Workspace(object):
                     if "MountainCar" in self.cfg.env:
                         velocity = float(next_obs[1])
                         print(f"[VLM-REWARD] step {self.step} | env: {env_reward_signal:.2f} | progress: {progress_reward:.4f} (pos: {current_pos:.3f}) | vel: {velocity:.4f} | vel_rew: {velocity_reward:.4f} | CLIP: {clip_reward:.4f} | bonus: {success_bonus:.2f} | shaped: {shaped_reward:.4f} | final: {reward_hat:.4f}")
+                    elif "LunarLander" in self.cfg.env:
+                        print(f"[VLM-REWARD] step {self.step} | angle: {angle:.3f} | vy: {vy:.3f} | legs: {left_leg+right_leg:.1f} | upright: {upright_bonus:.3f} | descent: {descent_bonus:.3f} | CLIP: {clip_reward:.4f} | shaped: {shaped_reward:.4f} | final: {reward_hat:.4f}")
                     else:
-                        print(f"[VLM-REWARD] step {self.step} | env_reward: {env_reward_signal:.2f} | CLIP_score: {float(raw_vlm_score):.4f} | CLIP_scaled: {clip_reward:.4f} | final: {reward_hat:.4f}")
+                        print(f"[VLM-REWARD] step {self.step} | env_reward: {env_reward_signal:.2f} | CLIP_score: {float(raw_vlm_score):.4f} | final: {reward_hat:.4f}")
                 
                 # Collect true environment reward for success tracking
                 true_episode_reward += reward
@@ -987,6 +992,9 @@ class Workspace(object):
                 if "MountainCar" in self.cfg.env:
                     position = next_obs[0]  # Use next_obs to track latest position
                     episode_success = max(episode_success, 1.0 if position > 0.45 else 0.0)
+                elif "LunarLander" in self.cfg.env:
+                # LunarLander success = reward > 200 in episode, or use extra['landed']
+                    episode_success = max(episode_success, 1.0 if true_episode_reward >= 200 else 0.0)
                 else:
                     episode_success = max(episode_success, extra.get('success', 0))
                 

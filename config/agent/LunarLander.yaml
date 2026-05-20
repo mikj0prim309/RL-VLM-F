@@ -1,0 +1,99 @@
+defaults:
+  - agent: sac
+  - _self_
+    
+# this needs to be specified manually
+experiment: PEBBLE
+
+# Device configuration
+device: cuda
+
+# reward learning
+segment: 50
+activation: tanh
+num_seed_steps: 4000
+num_unsup_steps: 5000
+num_interact: 5000
+reward_lr: 0.0003
+reward_batch: 128
+# reward_update: 200
+reward_update: 50 
+feed_type: 0
+reset_update: 100
+topK: 5
+ensemble_size: 3
+max_feedback: 1400
+large_batch: 10
+label_margin: 0.0
+teacher_beta: -1
+teacher_gamma: 1
+teacher_eps_mistake: 0
+teacher_eps_skip: 0
+teacher_eps_equal: 0
+
+# scheduling
+reward_schedule: 0
+
+num_train_steps: 1e6
+replay_buffer_capacity: ${num_train_steps}
+
+# VLM REWARD CONFIGURATION (default values, can be overridden per environment)
+vlm_reward:
+  # VLM scaling factor - multiplies raw CLIP difference
+  lambda_vlm: 30.0  # Default strong signal
+  scale_factor: 1.0
+  margin: 0.01
+  alpha: 0.1
+
+# evaluation config
+eval_frequency: 10000
+num_eval_episodes: 10
+
+# logger
+log_frequency: 10000
+log_save_tb: false
+save_interval: ${num_interact}
+
+# video recorder
+save_video: false
+
+# setups
+seed: 1
+
+# Environment
+env: LunarLanderContinuous-v3
+gradient_update: 1
+
+# vlm label
+vlm_label: 0
+vlm: bard
+flip_vlm_label: 0
+sum_segment_score: false
+collect_data_interval: 0
+max_image_difference: 0
+use_first_and_last: 0
+image_reward: 0
+resnet: 0 # default
+conv_kernel_sizes: [5, 3, 3, 3] # default
+conv_n_channels: [16, 32, 64, 128] # default
+conv_strides: [3, 2, 2, 2] # default
+image_size: 300
+cached_label_path: null
+
+# exp_name
+exp_name: gemini_template_1
+prompt: ???
+clip_prompt: "A rocket lander is landing safely on the ground."
+reward: learn_from_preference
+
+# load pretrained models
+reward_model_load_dir: "None"
+reward_model_score_load_dir: "None"
+agent_model_load_dir: "None"
+mode: train
+save_images: false
+
+# hydra configuration
+hydra:
+    run:
+        dir: C:/RL-VLM-F-exp

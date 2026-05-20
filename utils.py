@@ -93,6 +93,12 @@ def make_classic_control_env(cfg):
         except:
             raise RuntimeError("Failed to create MountainCar-v0 environment. Ensure gymnasium is installed.")
         # Wrap to convert discrete -> continuous for agent compatibility
+    elif "LunarLander" in cfg.env:
+        try:
+            env = gym.make('LunarLanderContinuous-v3', render_mode='rgb_array')
+            env._max_episode_steps = 1000
+        except:
+            raise RuntimeError("Failed to create LunarLanderContinuous-v2 environment. Ensure gymnasium is installed.")    
     else:
         raise NotImplementedError
     

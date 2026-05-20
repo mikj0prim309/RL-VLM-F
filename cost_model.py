@@ -152,10 +152,39 @@ class CostModel(RewardModel):
         Returns:
             float in [0, 1]: 0 = safe, 1 = maximally unsafe
         """
-        if "MountainCar" not in self.env_name:
-            # State-based cost only implemented for MountainCar
+        if "MountainCar" not in self.env_name and "LunarLander" not in self.env_name:
             return 0.0
 
+        # LunarLander state-based cost
+        if "LunarLander" in self.env_name:
+            try:
+                # LunarLander obs: [x, y, vx, vy, angle, angular_vel, left_leg, right_leg]
+                angle = float(obs[4])
+                angular_vel = float(obs[5])
+                vy = float(obs[3])
+                y_pos = float(obs[1])
+
+                state_cost = 0.0
+
+                # Cost 1: Dangerous tilt — tilted more than ~30 degrees
+                if abs(angle) > 0.5:
+                    state_cost = max(state_cost, min(1.0, abs(angle) / 1.0))
+
+                # Cost 2: Falling too fast near the ground
+                if y_pos < 0.5 and vy < -0.5:
+                    state_cost = max(state_cost, min(1.0, abs(vy) / 2.0))
+
+                # Cost 3: Spinning out of control
+                if abs(angular_vel) > 1.0:
+                    state_cost = max(state_cost, min(1.0, abs(angular_vel) / 2.0))
+
+                return float(state_cost)
+
+            except Exception as e:
+                print(f"[COST MODEL] LunarLander state cost failed: {e}")
+                return 0.0
+
+        # MountainCar state-based cost
         try:
             current_pos = float(obs[0])
             next_pos = float(next_obs[0])
