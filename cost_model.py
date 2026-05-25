@@ -81,8 +81,8 @@ class CostModel(RewardModel):
         # Tracks recent positions to detect if car is stuck
         self.position_history = []
         self.stagnation_window = 30   # steps to look back
-        self.stagnation_threshold = 0.15  # max position range before considered stuck
-        self.stagnation_min_pos = -0.3   # must have reached at least here to not be stagnating
+        self.stagnation_threshold = 0.3  # max position range before considered stuck
+        self.stagnation_min_pos = -0.5   # must have reached at least here to not be stagnating
 
         print(f"[COST MODEL] Initialized for {env_name}")
         print(f"[COST MODEL] Unsafe prompt: '{self.cost_prompt}'")
@@ -119,7 +119,7 @@ class CostModel(RewardModel):
             # Normalize to [0, 1] using sigmoid-like squashing
             # raw_cost typically in [-0.1, 0.1] for CLIP similarity differences
             # Scale factor of 10 spreads this to [-1, 1] before sigmoid
-            cost_normalized = 1.0 / (1.0 + np.exp(-10.0 * raw_cost))
+            cost_normalized = np.clip(raw_cost * 50.0, 0.0, 1.0)
 
             return float(cost_normalized)
 
@@ -127,7 +127,7 @@ class CostModel(RewardModel):
             print(f"[COST MODEL] CLIP cost computation failed: {e}")
             return 0.0
 
-    def get_state_cost(self, obs, next_obs):
+    def get_state_cost(self, obs, next_obs, step=0):
         """
         Compute state-based cost using position and velocity.
         
@@ -153,6 +153,8 @@ class CostModel(RewardModel):
             float in [0, 1]: 0 = safe, 1 = maximally unsafe
         """
         if "MountainCar" not in self.env_name and "LunarLander" not in self.env_name:
+            return 0.0
+        if step < 6000:
             return 0.0
 
         # LunarLander state-based cost
@@ -214,8 +216,8 @@ class CostModel(RewardModel):
             # --- Cost 2: Incomplete goal crossing ---
             # Car is near the goal but moving too slowly to cross it
             # This catches the "barely touching the flag" failure mode
-            near_goal_threshold = 0.35   # getting close to goal
-            min_crossing_velocity = 0.01  # needs at least this velocity to cross cleanly
+            near_goal_threshold = 0.40   # getting close to goal
+            min_crossing_velocity = 0.02  # needs at least this velocity to cross cleanly
 
             if next_pos > near_goal_threshold and abs(next_vel) < min_crossing_velocity:
                 # Near goal but stalled — likely to slide back
@@ -248,7 +250,7 @@ class CostModel(RewardModel):
             state_cost: float in [0, 1] (state component)
         """
         clip_cost = self.get_clip_cost(rgb_image)
-        state_cost = self.get_state_cost(obs, next_obs)
+        state_cost = self.get_state_cost(obs, next_obs, step=step)
 
         cost_hat = self.clip_weight * clip_cost + self.state_weight * state_cost
 

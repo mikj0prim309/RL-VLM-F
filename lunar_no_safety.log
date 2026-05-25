@@ -1,0 +1,38 @@
+Gym has been unmaintained since 2022 and does not support NumPy 2.0 amongst other critical functionality.
+Please upgrade to Gymnasium, the maintained drop-in replacement of Gym, or contact the authors of your software and request that they upgrade.
+Users of this version of Gym should be able to simply replace 'import gym' with 'import gymnasium as gym' in the vast majority of cases.
+See the migration guide at https://gymnasium.farama.org/introduction/migration_guide/ for additional information.
+CFG TOP LEVEL KEYS: dict_keys(['agent', 'experiment', 'device', 'segment', 'activation', 'num_seed_steps', 'num_unsup_steps', 'num_interact', 'reward_lr', 'reward_batch', 'reward_update', 'feed_type', 'reset_update', 'topK', 'ensemble_size', 'max_feedback', 'large_batch', 'label_margin', 'teacher_beta', 'teacher_gamma', 'teacher_eps_mistake', 'teacher_eps_skip', 'teacher_eps_equal', 'reward_schedule', 'num_train_steps', 'replay_buffer_capacity', 'vlm_reward', 'eval_frequency', 'num_eval_episodes', 'log_frequency', 'log_save_tb', 'save_interval', 'save_video', 'seed', 'env', 'gradient_update', 'use_safety', 'vlm_label', 'vlm', 'flip_vlm_label', 'sum_segment_score', 'collect_data_interval', 'max_image_difference', 'use_first_and_last', 'image_reward', 'resnet', 'conv_kernel_sizes', 'conv_n_channels', 'conv_strides', 'image_size', 'cached_label_path', 'exp_name', 'prompt', 'clip_prompt', 'reward', 'reward_model_load_dir', 'reward_model_score_load_dir', 'agent_model_load_dir', 'mode', 'save_images'])
+CFG.AGENT: {'_target_': 'agent.sac.SACAgent', '_recursive_': False, 'obs_dim': '???', 'action_dim': '???', 'action_range': '???', 'device': '${device}', 'critic_cfg': {'_target_': 'agent.critic.DoubleQCritic', 'obs_dim': '${agent.obs_dim}', 'action_dim': '${agent.action_dim}', 'hidden_dim': 1024, 'hidden_depth': 2}, 'actor_cfg': {'_target_': 'agent.actor.DiagGaussianActor', 'obs_dim': '${agent.obs_dim}', 'action_dim': '${agent.action_dim}', 'hidden_dim': 1024, 'hidden_depth': 2, 'log_std_bounds': [-5, 2]}, 'discount': 0.99, 'init_temperature': 0.1, 'alpha_lr': 0.0001, 'alpha_betas': [0.9, 0.999], 'actor_lr': 0.0001, 'actor_betas': [0.9, 0.999], 'actor_update_frequency': 2, 'critic_lr': 0.0003, 'critic_betas': [0.9, 0.999], 'critic_tau': 0.005, 'critic_target_update_frequency': 1, 'batch_size': 512, 'learnable_temperature': True}
+workspace: C:\Users\User\Downloads\test\RL-VLM-F
+project root (original cwd): C:\Users\User\Downloads\test\RL-VLM-F
+Image-based reward enabled: True
+Error executing job with overrides: ['env=LunarLanderContinuous-v3', 'image_reward=1', 'num_train_steps=100000', 'seed=0', 'use_safety=false', 'exp_name=lunar_no_safety']
+Traceback (most recent call last):
+  File "C:\Users\User\Downloads\test\RL-VLM-F\train_PEBBLE.py", line 1078, in <module>
+    main()
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\main.py", line 94, in decorated_main
+    _run_hydra(
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\utils.py", line 394, in _run_hydra
+    _run_app(
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\utils.py", line 457, in _run_app
+    run_and_report(
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\utils.py", line 223, in run_and_report
+    raise ex
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\utils.py", line 220, in run_and_report
+    return func()
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\utils.py", line 458, in <lambda>
+    lambda: hydra.run(
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\_internal\hydra.py", line 132, in run
+    _ = ret.return_value
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\core\utils.py", line 260, in return_value
+    raise self._return_value
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\site-packages\hydra\core\utils.py", line 186, in run_job
+    ret.return_value = task_function(task_cfg)
+  File "C:\Users\User\Downloads\test\RL-VLM-F\train_PEBBLE.py", line 1069, in main
+    workspace = Workspace(cfg)
+  File "C:\Users\User\Downloads\test\RL-VLM-F\train_PEBBLE.py", line 74, in __init__
+    print(f"CONFIG CHECK \u2192 device: {self.device} | lambda_vlm: {self.lambda_vlm}")
+  File "C:\Users\User\anaconda3\envs\rlvlmf\lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+UnicodeEncodeError: 'charmap' codec can't encode character '\u2192' in position 13: character maps to <undefined>

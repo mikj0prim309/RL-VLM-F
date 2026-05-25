@@ -40,7 +40,7 @@ replay_buffer_capacity: ${num_train_steps}
 # VLM REWARD CONFIGURATION (default values, can be overridden per environment)
 vlm_reward:
   # VLM scaling factor - multiplies raw CLIP difference
-  lambda_vlm: 30.0  # Default strong signal
+  lambda_vlm: 10.0  # Default strong signal
   scale_factor: 1.0
   margin: 0.01
   alpha: 0.1
@@ -63,6 +63,10 @@ seed: 1
 # Environment
 env: MountainCar-v0
 gradient_update: 1
+
+# Safety switch
+use_safety: true
+
 
 # vlm label
 vlm_label: 0

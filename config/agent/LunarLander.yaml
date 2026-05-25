@@ -8,6 +8,9 @@ experiment: PEBBLE
 # Device configuration
 device: cuda
 
+# safety switch
+use_safety: false
+exp_name: lunarlander_no_safety
 # reward learning
 segment: 50
 activation: tanh
@@ -34,7 +37,7 @@ teacher_eps_equal: 0
 # scheduling
 reward_schedule: 0
 
-num_train_steps: 1e6
+num_train_steps: 100000
 replay_buffer_capacity: ${num_train_steps}
 
 # VLM REWARD CONFIGURATION (default values, can be overridden per environment)
@@ -81,7 +84,7 @@ image_size: 300
 cached_label_path: null
 
 # exp_name
-exp_name: gemini_template_1
+
 prompt: ???
 clip_prompt: "A rocket lander is landing safely on the ground."
 reward: learn_from_preference

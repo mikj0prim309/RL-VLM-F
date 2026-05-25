@@ -71,7 +71,7 @@ class Workspace(object):
         else:
             self.lambda_vlm = 1.0
         
-        print(f"CONFIG CHECK → device: {self.device} | lambda_vlm: {self.lambda_vlm}")
+        print(f"CONFIG CHECK - device: {self.device} | lambda_vlm: {self.lambda_vlm}")
         
         self.log_success = False
         
@@ -339,7 +339,7 @@ class Workspace(object):
                             rgb_image = rgb_image[100:400, 100:400, :]
                     else:
                         rgb_image = rgb_image[::-1, :, :]
-                elif self.cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0"]:
+                elif self.cfg.env in ["CartPole-v1", "Acrobot-v1", "MountainCar-v0", "Pendulum-v0", "LunarLanderContinuous-v3"]:
                     rgb_image = self.env.render()
                 else:
                     rgb_image = self.env.render()
@@ -564,6 +564,8 @@ class Workspace(object):
         reward_learning_acc = 0
         vlm_acc = 0
         eval_cnt = 0
+        cost_hat, clip_cost, state_cost = 0.0, 0.0, 0.0
+        extra = {}
         
         # SUCCESS RATE TRACKING (STABILITY MONITORING)
         success_count = 0  # Count successes in last 1000 steps
@@ -618,10 +620,6 @@ class Workspace(object):
                     self.logger.log('train/reward_learning_acc', reward_learning_acc, self.step)
                     self.logger.log('train/vlm_acc', vlm_acc, self.step)
                     self.logger.log('train/success_rate_last_1000', success_rate, self.step)
-                    self.logger.log('train/cost_hat', cost_hat, self.step)
-                    self.logger.log('train/lambda_safety', self.lambda_safety, self.step)
-                    self.logger.log('train/clip_cost', clip_cost, self.step)
-                    self.logger.log('train/state_cost', state_cost, self.step)
                     self.logger.log('train/cost_hat', cost_hat, self.step)
                     self.logger.log('train/lambda_safety', self.lambda_safety, self.step)
                     self.logger.log('train/clip_cost', clip_cost, self.step)
@@ -888,9 +886,9 @@ class Workspace(object):
                         success_bonus = 0.2
                     crossing_bonus = 0.0
                     if float(next_obs[0]) >= 0.45:
-                        crossing_bonus = 1.5
-                    shaped_reward = (progress_reward * 0.85) + (0.1 * clip_reward) + success_bonus + crossing_bonus
-                    reward_hat = np.clip(shaped_reward, -1.0, 2.0)
+                        crossing_bonus = 0.5
+                    shaped_reward = (progress_reward * 0.85) + (0.05 * clip_reward) + (0.05 * velocity_reward) + success_bonus + crossing_bonus
+                    reward_hat = np.clip(shaped_reward, -1.0, 1.5)
 
                 elif "LunarLander" in self.cfg.env:
                     # LunarLander obs: [x, y, vx, vy, angle, angular_vel, left_leg, right_leg]
@@ -926,19 +924,19 @@ class Workspace(object):
                     reward_hat = np.clip(shaped_reward, -1.0, 2.0)
                 # ── SAFETY COST ──────────────────────────────────────────────────────
 # Compute cost signal from cost model
-                if self.lambda_safety > 0 or self.step % 500 == 0:
+                if getattr(self.cfg, 'use_safety', True):
                     cost_hat, clip_cost, state_cost = self.cost_model.get_cost(
-                    rgb_image, obs, next_obs, step=self.step
+                        rgb_image, obs, next_obs, step=self.step
                 )
                 else:
                     cost_hat, clip_cost, state_cost = 0.0, 0.0, 0.0
-
 # Update Lagrangian multiplier
 # lambda grows if cost exceeds limit, shrinks if below limit
-                self.lambda_safety = max(
-                    0.0,
-                self.lambda_safety + self.lambda_safety_lr * (cost_hat - self.cost_limit)
-                )
+                if getattr(self.cfg, 'use_safety', True):
+                    self.lambda_safety = max(
+                        0.0,
+                        self.lambda_safety + self.lambda_safety_lr * (cost_hat - self.cost_limit)
+                 )
 
 # Apply safety constraint to reward
 # Only apply after unsupervised phase so agent learns task first
@@ -1007,7 +1005,10 @@ class Workspace(object):
                     self.reward_model.add_data(obs, action, reward, done, img=rgb_image)
 
             # Track success state for prioritized replay (progress > 0.7 indicates near-goal)
-            is_success = (progress_reward > 0.7)
+            if "LunarLander" in self.cfg.env:
+                is_success = (float(obs[6]) + float(obs[7]) >= 1.0)  # at least one leg touching
+            else:
+                is_success = (progress_reward > 0.7)
             
             # Stability check: Print success states for monitoring
             if is_success and self.step % 100 == 0:
